@@ -1,0 +1,125 @@
+import * as Print from 'expo-print';
+import * as Sharing from 'expo-sharing';
+import { RAMESH_BASELINE_MEDS, RAMESH_PATIENT } from '../data/ramesh';
+import { getDisplayCards, type NormalizedCard, type NormalizedEvaluation } from './apiAdapter';
+import { scrubLadip } from './scrub';
+
+function esc(value: string): string {
+  return scrubLadip(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderCardBlock(card: NormalizedCard): string {
+  return `
+    <div class="card">
+      <div class="card-head">
+        <span class="sev">${esc(card.severity.toUpperCase())}</span>
+        <strong>${esc(card.title)}</strong>
+      </div>
+      <p>${esc(card.mechanism)}</p>
+      <p><strong>Next step:</strong> ${esc(card.action)}</p>
+      ${card.labToOrder ? `<p><strong>Suggested test:</strong> ${esc(card.labToOrder)}</p>` : ''}
+    </div>
+  `;
+}
+
+export function buildReconciliationHtml(params: {
+  addedStrips: string[];
+  egfr: number;
+  potassium: number;
+  evaluation: NormalizedEvaluation | null;
+}): string {
+  const { addedStrips, egfr, potassium, evaluation } = params;
+  const allCards = evaluation ? getDisplayCards(evaluation) : [];
+  const missingLabs = evaluation?.missingLabsForCollapse || [];
+  const emptyLine =
+    missingLabs.length > 0
+      ? `Some lab values are missing (${esc(missingLabs.join(', '))}). Please ask your doctor to review.`
+      : 'No new conflicts found alongside regular medicines.';
+  const unassessed = evaluation?.unassessed || [];
+  const dateStr = new Date().toISOString().slice(0, 10);
+
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  body { font-family: -apple-system, Helvetica, Arial, sans-serif; color: #111827; font-size: 12px; line-height: 1.5; margin: 28px; }
+  h1 { font-size: 18px; margin: 0 0 4px 0; }
+  .sub { font-size: 11px; color: #475569; margin-bottom: 16px; border-bottom: 1px solid #111827; padding-bottom: 10px; }
+  h2 { font-size: 13px; margin: 16px 0 6px 0; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+  th, td { border: 1px solid #cbd5e1; padding: 7px 8px; text-align: left; }
+  th { background: #f8fafc; }
+  .card { border: 1px solid #cbd5e1; border-left: 4px solid #111827; padding: 10px; margin-bottom: 10px; border-radius: 6px; }
+  .card-head { margin-bottom: 4px; }
+  .sev { font-weight: bold; font-size: 10px; letter-spacing: 0.05em; margin-right: 6px; }
+  .sign { margin-top: 26px; display: flex; justify-content: space-between; gap: 24px; }
+  .sig-box { border-top: 1px solid #111827; padding-top: 6px; width: 46%; font-size: 11px; color: #475569; }
+  .disc { margin-top: 20px; background: #f8fafc; border: 1px solid #e2e8f0; padding: 8px 10px; font-size: 10.5px; color: #475569; border-radius: 6px; }
+</style>
+</head>
+<body>
+  <h1>Sanjeevani — Medicine Check Summary</h1>
+  <div class="sub">
+    Date: ${esc(dateStr)} · Patient: ${esc(RAMESH_PATIENT.displayName)} (${esc(RAMESH_PATIENT.ageLabel)})<br/>
+    Kidney test (eGFR): ${egfr} · Potassium: ${potassium}
+  </div>
+
+  <h2>Regular Medicines (${RAMESH_BASELINE_MEDS.length})</h2>
+  <table>
+    <thead><tr><th>Medicine</th><th>Ingredients</th><th>Used for</th></tr></thead>
+    <tbody>
+      ${RAMESH_BASELINE_MEDS.map(
+        (m) => `<tr><td><strong>${esc(m.brand)}</strong></td><td>${esc(m.composition)}</td><td>${esc(m.tag)}</td></tr>`
+      ).join('')}
+    </tbody>
+  </table>
+
+  <h2>New Medicines Checked (${addedStrips.length})</h2>
+  <p>${addedStrips.length ? addedStrips.map(esc).join(', ') : 'None added.'}</p>
+
+  <h2>Findings (${allCards.length})</h2>
+  ${allCards.length ? allCards.map(renderCardBlock).join('') : `<p>${emptyLine}</p>`}
+
+  ${
+    unassessed.length
+      ? `<h2>Could Not Check (${unassessed.length})</h2>
+         <ul>${unassessed
+           .map((u) => `<li><strong>${esc(u.input)}</strong>: ${esc(u.banner)}</li>`)
+           .join('')}</ul>`
+      : ''
+  }
+
+  <div class="sign">
+    <div class="sig-box">Doctor / Pharmacist Signature</div>
+    <div class="sig-box">Notes / Date</div>
+  </div>
+
+  <div class="disc">
+    For guidance only. Always review medicine changes with your doctor or pharmacist.
+  </div>
+</body>
+</html>`;
+}
+
+export async function exportReconciliationPdf(params: {
+  addedStrips: string[];
+  egfr: number;
+  potassium: number;
+  evaluation: NormalizedEvaluation | null;
+}): Promise<void> {
+  const html = buildReconciliationHtml(params);
+  const { uri } = await Print.printToFileAsync({ html });
+  const canShare = await Sharing.isAvailableAsync();
+  if (canShare) {
+    await Sharing.shareAsync(uri, {
+      mimeType: 'application/pdf',
+      dialogTitle: 'Share Medicine Check Summary (PDF)',
+      UTI: 'com.adobe.pdf',
+    });
+  }
+}

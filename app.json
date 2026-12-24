@@ -1,0 +1,53 @@
+{
+  "expo": {
+    "name": "Sanjeevani",
+    "slug": "sanjeevani",
+    "scheme": "sanjeevani",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#FFFFFF",
+    "ios": {
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSCameraUsageDescription": "Sanjeevani uses the camera to scan medicine strips.",
+        "NSPhotoLibraryUsageDescription": "Select a photo of a medicine strip to extract brand and salt text."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#111827"
+      },
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO"
+      ]
+    },
+    "plugins": [
+      "expo-router",
+      "expo-font",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Sanjeevani uses the camera to scan medicine strips."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Select a photo of a medicine strip to extract brand and salt text."
+        }
+      ],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Sanjeevani uses the microphone only while you tap to ask a medicine question.",
+          "enableBackgroundPlayback": false,
+          "enableBackgroundRecording": false
+        }
+      ],
+      "expo-status-bar",
+      "expo-sharing"
+    ]
+  }
+}

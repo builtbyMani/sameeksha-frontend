@@ -1,0 +1,46 @@
+{
+  "name": "sanjeevani-mobile-app",
+  "version": "1.0.0",
+  "private": true,
+  "main": "expo-router/entry",
+  "scripts": {
+    "start": "expo start",
+    "android": "expo start --android",
+    "ios": "expo start --ios",
+    "typecheck": "tsc --noEmit",
+    "test": "rm -rf /tmp/sanjeevani-tests && tsc --outDir /tmp/sanjeevani-tests --module commonjs --moduleResolution node --target ES2022 --esModuleInterop --resolveJsonModule --skipLibCheck --strict tests/core.test.ts && node --test /tmp/sanjeevani-tests/tests/core.test.js && rm -rf /tmp/sanjeevani-tests"
+  },
+  "dependencies": {
+    "@expo-google-fonts/inter": "^0.4.3",
+    "@expo-google-fonts/jetbrains-mono": "^0.4.1",
+    "@expo-google-fonts/outfit": "^0.4.3",
+    "@expo-google-fonts/plus-jakarta-sans": "^0.4.2",
+    "@react-native-community/slider": "5.2.1",
+    "expo": "~58.1.5",
+    "expo-audio": "~58.0.12",
+    "expo-camera": "~58.0.15",
+    "expo-constants": "~58.0.16",
+    "expo-file-system": "~58.0.18",
+    "expo-font": "~58.0.12",
+    "expo-haptics": "~58.0.8",
+    "expo-image-manipulator": "~58.0.16",
+    "expo-image-picker": "~58.0.10",
+    "expo-linking": "~58.0.18",
+    "expo-print": "~58.0.9",
+    "expo-router": "~58.1.2",
+    "expo-sharing": "~58.0.25",
+    "expo-speech": "~58.0.4",
+    "expo-status-bar": "~58.0.6",
+    "lucide-react-native": "^1.96.0",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "react-native": "0.88.2",
+    "react-native-safe-area-context": "~5.11.1",
+    "react-native-screens": "~4.31.0",
+    "react-native-svg": "15.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  }
+}
