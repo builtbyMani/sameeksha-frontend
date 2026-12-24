@@ -1,4 +1,5 @@
 import { Platform } from 'react-native';
+import { File, UploadType } from 'expo-file-system';
 import * as ImageManipulator from 'expo-image-manipulator';
 import {
   buildOfflineFallbackEvaluation,
@@ -368,38 +369,74 @@ export async function scanStripApi(
   }
 ): Promise<ScanStripResult> {
   const root = normalizeBaseUrl(baseUrl);
-  const form = new FormData();
-  form.append('file', {
-    uri: params.imageUri,
-    name: params.fileName || `strip-${Date.now()}.jpg`,
-    type: params.mimeType || 'image/jpeg',
-  } as unknown as Blob);
-  form.append('baseline', JSON.stringify(params.baseline));
-  form.append('labs', JSON.stringify(buildSafeLabs(params.labs)));
+  const url = `${root}/api/v1/demo/scan-strip`;
+  const fileUri = /^(file|content):\/\//i.test(params.imageUri)
+    ? params.imageUri
+    : `file://${params.imageUri}`;
+  const parameters: Record<string, string> = {
+    baseline: JSON.stringify(params.baseline),
+    labs: JSON.stringify(buildSafeLabs(params.labs)),
+  };
   if (params.confirmBrands && params.confirmBrands.length > 0) {
     // Backend accepts single brand or comma-separated multiple systemic brands.
-    form.append('confirm_brand', params.confirmBrands.join(','));
+    parameters.confirm_brand = params.confirmBrands.join(',');
   }
 
+  const timeoutController = new AbortController();
+  const onExternal = () => timeoutController.abort();
+  if (params.signal) {
+    if (params.signal.aborted) {
+      return {
+        status: 'CANCELLED',
+        requiresConfirmation: false,
+        banner: null,
+        detail: 'Scan cancelled.',
+        candidates: [],
+        mentions: [],
+        topicalNotAssessed: [],
+        matchedAll: [],
+        evaluation: null,
+        elapsedMs: null,
+        matcherProvenance: null,
+        degraded: true,
+        countsAreComputed: false,
+        error: { status: 0, code: 'CANCELLED', message: 'Scan cancelled.' },
+        timedOut: false,
+        aborted: true,
+      };
+    }
+    params.signal.addEventListener('abort', onExternal, { once: true });
+  }
+  const timer = setTimeout(() => timeoutController.abort(), OCR_TIMEOUT_MS);
+
   try {
-    const res = await fetchWithTimeout(
-      `${root}/api/v1/demo/scan-strip`,
-      { method: 'POST', body: form },
-      OCR_TIMEOUT_MS,
-      params.signal
-    );
-    const body = await safeJson(res);
-    if (!res.ok) {
-      const err = parseApiError(res.status, body);
-      console.warn('[scan_http]', res.status, err.code, err.message);
+    // Native expo-file-system multipart upload avoids RN Android fetch/FormData issues.
+    const uploadRes = await new File(fileUri).upload(url, {
+      httpMethod: 'POST',
+      uploadType: UploadType.MULTIPART,
+      fieldName: 'file',
+      mimeType: params.mimeType || 'image/jpeg',
+      parameters,
+      sessionType: 'foreground',
+      signal: timeoutController.signal,
+    });
+    let body: unknown = null;
+    try {
+      body = uploadRes.body ? JSON.parse(uploadRes.body) : null;
+    } catch {
+      body = null;
+    }
+    if (uploadRes.status < 200 || uploadRes.status >= 300) {
+      const err = parseApiError(uploadRes.status, body);
+      console.warn('[scan_http]', uploadRes.status, err.code, err.message);
       const userMessage =
-        res.status === 413
+        uploadRes.status === 413
           ? 'Photo is too large (max 8 MB). Please retake or pick a smaller photo. [scan_http 413]'
-          : res.status === 422
+          : uploadRes.status === 422
           ? `${err.message} [scan_http 422]`
-          : res.status === 503
+          : uploadRes.status === 503
           ? `${err.message || 'Could not reach scanner service (HTTP 503).'} [scan_http 503]`
-          : `${err.message} [scan_http ${res.status}]`;
+          : `${err.message} [scan_http ${uploadRes.status}]`;
       return {
         status: err.code,
         requiresConfirmation: false,
@@ -423,16 +460,18 @@ export async function scanStripApi(
   } catch (err) {
     const abortedByUser = Boolean(params.signal?.aborted);
     const isAbort = err instanceof Error && err.name === 'AbortError';
+    const rawMsg = err instanceof Error ? err.message : String(err);
     console.warn(
       '[scan_http]',
-      abortedByUser ? 'cancelled' : isAbort ? 'timeout_30s' : 'network_error',
-      err instanceof Error ? err.message : String(err)
+      abortedByUser ? 'cancelled' : isAbort ? 'timeout_30s' : 'upload_error',
+      fileUri,
+      rawMsg
     );
     const detail = abortedByUser
       ? 'Scan cancelled.'
       : isAbort
       ? 'Scan timed out after 30 seconds. Try a clearer photo in bright light. [scan_http timeout]'
-      : 'Could not reach scanner (network error). Check your Wi-Fi and server address. [scan_http network]';
+      : `Could not reach scanner (${rawMsg}). Check your Wi-Fi and server address. [scan_http network]`;
     return {
       status: abortedByUser ? 'CANCELLED' : isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
       requiresConfirmation: false,
@@ -455,5 +494,8 @@ export async function scanStripApi(
       timedOut: isAbort && !abortedByUser,
       aborted: abortedByUser,
     };
+  } finally {
+    clearTimeout(timer);
+    if (params.signal) params.signal.removeEventListener('abort', onExternal);
   }
 }

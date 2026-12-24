@@ -1,4 +1,4 @@
-import { Directory, File, Paths } from 'expo-file-system';
+import { Directory, File, Paths, UploadType } from 'expo-file-system';
 import { parseApiError } from './apiAdapter';
 import { normalizeBaseUrl } from './apiClient';
 import {
@@ -178,6 +178,23 @@ export interface SttResult {
   errorDetail: string | null;
 }
 
+function normalizeFileUri(uri: string): string {
+  if (/^(file|content):\/\//i.test(uri)) return uri;
+  return `file://${uri}`;
+}
+
+function getHeaderCaseInsensitive(
+  headers: Record<string, string> | undefined,
+  target: string
+): string | null {
+  if (!headers) return null;
+  const low = target.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === low) return v;
+  }
+  return null;
+}
+
 export async function transcribeVoiceApi(
   baseUrl: string,
   params: {
@@ -189,62 +206,81 @@ export async function transcribeVoiceApi(
   }
 ): Promise<SttResult> {
   const root = normalizeBaseUrl(baseUrl);
-  const form = new FormData();
-  // Do NOT set Content-Type manually — React Native must add multipart boundary.
-  form.append('file', {
-    uri: params.audioUri,
-    name: params.fileName,
-    type: params.mimeType,
-  } as unknown as Blob);
-  form.append('language', params.language);
+  const url = `${root}/api/v1/demo/voice-stt`;
+  const fileUri = normalizeFileUri(params.audioUri);
+
+  const timeoutController = new AbortController();
+  const onExternal = () => timeoutController.abort();
+  if (params.signal) {
+    if (params.signal.aborted) {
+      return { transcript: null, provider: null, status: null, errorDetail: null };
+    }
+    params.signal.addEventListener('abort', onExternal, { once: true });
+  }
+  const timer = setTimeout(() => timeoutController.abort(), VOICE_STT_TIMEOUT_MS);
 
   try {
-    const res = await fetchWithTimeout(
-      `${root}/api/v1/demo/voice-stt`,
-      { method: 'POST', body: form },
-      VOICE_STT_TIMEOUT_MS,
-      params.signal
-    );
-    if (!res.ok) {
-      let errBody: unknown = null;
-      try {
-        errBody = await res.json();
-      } catch {
-        // non-JSON body
-      }
-      const detail = extractVoiceErrorDetail(res.status, errBody);
-      console.warn('[stt_http]', res.status, detail);
+    // Use native expo-file-system multipart upload to bypass RN Android fetch/FormData bugs.
+    const uploadRes = await new File(fileUri).upload(url, {
+      httpMethod: 'POST',
+      uploadType: UploadType.MULTIPART,
+      fieldName: 'file',
+      mimeType: params.mimeType || 'audio/mp4',
+      parameters: { language: params.language },
+      sessionType: 'foreground',
+      signal: timeoutController.signal,
+    });
+
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = uploadRes.body ? (JSON.parse(uploadRes.body) as Record<string, unknown>) : null;
+    } catch {
+      parsed = null;
+    }
+
+    if (uploadRes.status < 200 || uploadRes.status >= 300) {
+      const detail = extractVoiceErrorDetail(uploadRes.status, parsed);
+      console.warn('[stt_http]', uploadRes.status, detail);
       return {
         transcript: null,
         provider: null,
-        status: res.status,
-        errorDetail: `[stt_http ${res.status}] ${detail}`,
+        status: uploadRes.status,
+        errorDetail: `STT HTTP ${uploadRes.status}: ${detail}`,
       };
     }
-    const body = (await res.json()) as { transcript?: string; provider?: string };
-    const text = typeof body.transcript === 'string' ? body.transcript.trim() : '';
-    const provider = res.headers.get('X-Voice-Provider') || body.provider || null;
+
+    const text = typeof parsed?.transcript === 'string' ? parsed.transcript.trim() : '';
+    const provider =
+      getHeaderCaseInsensitive(uploadRes.headers, 'X-Voice-Provider') ||
+      (typeof parsed?.provider === 'string' ? parsed.provider : null);
     if (!text) {
+      console.warn('[stt_http] empty transcript', uploadRes.body?.slice(0, 200));
       return {
         transcript: null,
         provider,
-        status: res.status,
-        errorDetail: '[stt_http empty] No speech text returned',
+        status: uploadRes.status,
+        errorDetail: 'No speech text returned by server.',
       };
     }
-    return { transcript: text, provider, status: res.status, errorDetail: null };
+    return { transcript: text, provider, status: uploadRes.status, errorDetail: null };
   } catch (err) {
     if (params.signal?.aborted) {
       return { transcript: null, provider: null, status: null, errorDetail: null };
     }
+    const rawMsg = err instanceof Error ? err.message : String(err);
     const isAbort = err instanceof Error && err.name === 'AbortError';
-    console.warn('[stt_http]', isAbort ? 'timeout' : 'network', err instanceof Error ? err.message : String(err));
+    console.warn('[stt_http]', isAbort ? 'timeout' : 'upload_error', fileUri, rawMsg);
     return {
       transcript: null,
       provider: null,
       status: null,
-      errorDetail: isAbort ? '[stt_http timeout]' : '[stt_http network]',
+      errorDetail: isAbort
+        ? 'Voice upload timed out. Please try a shorter question.'
+        : `Voice upload failed: ${rawMsg}`,
     };
+  } finally {
+    clearTimeout(timer);
+    if (params.signal) params.signal.removeEventListener('abort', onExternal);
   }
 }
 

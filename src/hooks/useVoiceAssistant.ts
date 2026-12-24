@@ -466,7 +466,8 @@ export function useVoiceAssistant({
     }
 
     try {
-      const info = new File(uri).info();
+      const normalizedUri = /^(file|content):\/\//i.test(uri) ? uri : `file://${uri}`;
+      const info = new File(normalizedUri).info();
       if (typeof info.size === 'number' && info.size > VOICE_MAX_AUDIO_BYTES) {
         console.warn('[record_stop] exceeded size limit', info.size);
         submittingRef.current = false;
@@ -501,9 +502,10 @@ export function useVoiceAssistant({
       if (stt.errorDetail) console.warn('[stt_http]', stt.errorDetail);
       setPhase('idle');
       setErrorNote(
-        submitLang === 'te-IN'
-          ? 'మీ మాటలను అర్థం చేసుకోలేకపోయాము. దయచేసి దిగువ ప్రశ్నను నొక్కండి.'
-          : 'Could not transcribe speech. Please try again or tap a quick question below.'
+        stt.errorDetail ||
+          (submitLang === 'te-IN'
+            ? 'మీ మాటలను అర్థం చేసుకోలేకపోయాము. దయచేసి దిగువ ప్రశ్నను నొక్కండి.'
+            : 'Could not transcribe speech. Please try again or tap a quick question below.')
       );
       return;
     }

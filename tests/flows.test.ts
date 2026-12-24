@@ -58,9 +58,43 @@ let lastSharedUri = '';
 
 class MockFile {
   uri: string;
-  constructor(dir: { uri: string } | string, name: string) {
+  constructor(dir: { uri: string } | string, name?: string) {
     const base = typeof dir === 'string' ? dir : dir.uri;
-    this.uri = `${base.replace(/\/+$/, '')}/${name}`;
+    this.uri = name ? `${base.replace(/\/+$/, '')}/${name}` : base;
+  }
+  async upload(
+    url: string,
+    options: {
+      httpMethod?: string;
+      fieldName?: string;
+      mimeType?: string;
+      parameters?: Record<string, string>;
+      signal?: AbortSignal;
+    }
+  ): Promise<{ status: number; body: string; headers: Record<string, string> }> {
+    const form = new FormData();
+    form.append(options.fieldName || 'file', {
+      uri: this.uri,
+      type: options.mimeType || 'application/octet-stream',
+      name: this.uri.split('/').pop() || 'upload',
+    } as unknown as Blob);
+    for (const [k, v] of Object.entries(options.parameters || {})) {
+      form.append(k, v);
+    }
+    const res = await fetch(url, {
+      method: options.httpMethod || 'POST',
+      body: form,
+      signal: options.signal,
+    });
+    const body =
+      typeof res.text === 'function' ? await res.text() : JSON.stringify(await res.json());
+    const headers: Record<string, string> = {};
+    if (res.headers && typeof res.headers.forEach === 'function') {
+      res.headers.forEach((v, k) => {
+        headers[k] = v;
+      });
+    }
+    return { status: res.status, body, headers };
   }
   write(content: Uint8Array | ArrayBuffer | string): Promise<void> {
     const bytes =
@@ -118,6 +152,7 @@ const origLoad = (Module as unknown as { _load: (...args: unknown[]) => unknown 
     if (request === 'expo-file-system') {
       return {
         Paths: { cache: { uri: 'file:///mock-cache' } },
+        UploadType: { BINARY_CONTENT: 0, MULTIPART: 1 },
         File: MockFile,
       };
     }
