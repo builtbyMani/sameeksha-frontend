@@ -34,6 +34,10 @@ interface Props {
   onScanComplete: (asset: SelectedScanAsset, result: ScanStripResult) => void;
 }
 
+function stripDebugTags(msg: string): string {
+  return msg.replace(/\s*\[[a-z_]+(?:\s+[^\]]+)?\]/gi, '').trim();
+}
+
 export function CameraScanModal({
   visible,
   apiBaseUrl,
@@ -44,132 +48,149 @@ export function CameraScanModal({
 }: Props) {
   const insets = useSafeAreaInsets();
   const abortRef = useRef<AbortController | null>(null);
+  const busyRef = useRef(false);
+  const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
   const pickAndScan = async (source: 'camera' | 'library') => {
-    if (scanning) return;
+    if (busyRef.current || scanning) return;
+    busyRef.current = true;
+    setBusy(true);
     setStatusNote(null);
 
-    // Recheck live scan-health before capture; advisory only (block ONLY if unavailable/ocr_available===false).
     try {
-      const latestHealth = await fetchBackendHealth(apiBaseUrl);
-      if (isScannerBlocked(latestHealth)) {
-        console.warn('[scan_status] blocked by scan-health', latestHealth.ocrStatus, latestHealth.ocrAvailable);
-        setStatusNote('Scanner is unavailable on the server right now. Please type the medicine name. [scan_status]');
-        return;
-      }
-    } catch {
-      // Never block capture on a failed advisory health check.
-    }
-
-    let perm;
-    try {
-      perm =
-        source === 'camera'
-          ? await ImagePicker.requestCameraPermissionsAsync()
-          : await ImagePicker.requestMediaLibraryPermissionsAsync();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn('[camera_permission]', msg);
-      setStatusNote(`Permission check failed (${msg}). [camera_permission]`);
-      return;
-    }
-
-    if (perm.status !== 'granted') {
-      console.warn('[camera_permission] denied', source, perm.status);
-      setStatusNote(
-        source === 'camera'
-          ? 'Camera permission denied. Enable it in device Settings or pick from Photos. [camera_permission]'
-          : 'Photos permission denied. Enable it in device Settings or use Camera. [camera_permission]'
-      );
-      return;
-    }
-
-    let result;
-    try {
-      const options: ImagePicker.ImagePickerOptions = {
-        mediaTypes: ['images'],
-        allowsEditing: false,
-        quality: 0.7,
-        exif: false,
-      };
-      result =
-        source === 'camera'
-          ? await ImagePicker.launchCameraAsync(options)
-          : await ImagePicker.launchImageLibraryAsync(options);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn('[picker_result]', msg);
-      setStatusNote(`Could not open ${source} (${msg}). [picker_result]`);
-      return;
-    }
-
-    if (result.canceled) return;
-    const rawAsset = result.assets?.[0];
-    if (!rawAsset?.uri) {
-      console.warn('[picker_result] missing uri');
-      setStatusNote('No image was returned. Please try again. [picker_result]');
-      return;
-    }
-
-    setScanning(true);
-    setStatusNote('Uploading and reading the medicine strip (up to 30s)…');
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    try {
-      let uploadUri = rawAsset.uri;
-      let fileName = rawAsset.fileName || `strip-${Date.now()}.jpg`;
-      let mimeType = rawAsset.mimeType || 'image/jpeg';
-
-      // Always convert HEIC or oversized photos to JPEG (backend rejects HEIC).
-      const isHeic = /heic|heif/i.test(mimeType) || /\.heic$|\.heif$/i.test(fileName);
-      const tooLarge = Math.max(rawAsset.width || 0, rawAsset.height || 0) > 1600;
-      if (isHeic || tooLarge || !mimeType.startsWith('image/')) {
-        const prepared = await prepareStripImage(rawAsset.uri, rawAsset.width, rawAsset.height);
-        uploadUri = prepared.uri;
-        fileName = `strip-${Date.now()}.jpg`;
-        mimeType = 'image/jpeg';
+      // Recheck live scan-health before capture; advisory only (block ONLY if unavailable/ocr_available===false).
+      try {
+        const latestHealth = await fetchBackendHealth(apiBaseUrl);
+        if (isScannerBlocked(latestHealth)) {
+          console.warn('[scan_status] blocked by scan-health', latestHealth.ocrStatus, latestHealth.ocrAvailable);
+          setStatusNote('Scanner is unavailable on the server right now. Please type the medicine name.');
+          return;
+        }
+      } catch {
+        // Never block capture on a failed advisory health check.
       }
 
-      if (controller.signal.aborted) {
-        setStatusNote(null);
+      let perm;
+      try {
+        perm =
+          source === 'camera'
+            ? await ImagePicker.requestCameraPermissionsAsync()
+            : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[camera_permission]', msg);
+        setStatusNote('Could not check camera permission. Please try again or type the medicine name.');
         return;
       }
 
-      const asset: SelectedScanAsset = { uri: uploadUri, fileName, mimeType };
-      const res = await scanStripApi(apiBaseUrl, {
-        imageUri: asset.uri,
-        fileName: asset.fileName,
-        mimeType: asset.mimeType,
-        baseline,
-        labs,
-        signal: controller.signal,
-      });
+      if (perm.status !== 'granted') {
+        console.warn('[camera_permission] denied', source, perm.status);
+        setStatusNote(
+          source === 'camera'
+            ? 'Camera permission denied. Enable it in device Settings or pick from Photos.'
+            : 'Photos permission denied. Enable it in device Settings or use Camera.'
+        );
+        return;
+      }
 
-      if (res.aborted) {
-        setStatusNote(null);
+      let result;
+      try {
+        const options: ImagePicker.ImagePickerOptions = {
+          mediaTypes: ['images'],
+          allowsEditing: false,
+          quality: 0.7,
+          exif: false,
+        };
+        result =
+          source === 'camera'
+            ? await ImagePicker.launchCameraAsync(options)
+            : await ImagePicker.launchImageLibraryAsync(options);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[picker_result]', msg);
+        setStatusNote(`Could not open ${source}. Please try again or type the medicine name.`);
         return;
       }
-      if (res.timedOut || res.error?.code === 'NETWORK_ERROR') {
-        setStatusNote(res.detail || 'Could not reach scanner. [scan_http]');
+
+      if (result.canceled) return;
+      const rawAsset = result.assets?.[0];
+      if (!rawAsset?.uri) {
+        console.warn('[picker_result] missing uri');
+        setStatusNote('No image was returned. Please try again.');
         return;
       }
-      onScanComplete(asset, res);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn('[scan_http]', msg);
-      setStatusNote(`Could not prepare or upload photo (${msg}). [scan_http]`);
+
+      setScanning(true);
+      setStatusNote('Uploading and reading the medicine strip (up to 30s)…');
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        let uploadUri = rawAsset.uri;
+        let fileName = rawAsset.fileName || `strip-${Date.now()}.jpg`;
+        let mimeType = rawAsset.mimeType || 'image/jpeg';
+
+        // Always convert HEIC, oversized, missing-dimension, or >4MB photos to JPEG.
+        const isHeic =
+          /heic|heif/i.test(mimeType) ||
+          /\.heic$|\.heif$/i.test(fileName) ||
+          /\.heic(?:[?#]|$)|\.heif(?:[?#]|$)/i.test(rawAsset.uri);
+        const missingDims = !rawAsset.width || !rawAsset.height;
+        const tooLargeDims = Math.max(rawAsset.width || 0, rawAsset.height || 0) > 1600;
+        const tooLargeBytes = typeof rawAsset.fileSize === 'number' && rawAsset.fileSize > 4 * 1024 * 1024;
+        if (isHeic || missingDims || tooLargeDims || tooLargeBytes || !mimeType.startsWith('image/')) {
+          const prepared = await prepareStripImage(rawAsset.uri, rawAsset.width, rawAsset.height);
+          uploadUri = prepared.uri;
+          fileName = `strip-${Date.now()}.jpg`;
+          mimeType = 'image/jpeg';
+        }
+
+        if (controller.signal.aborted) {
+          setStatusNote(null);
+          return;
+        }
+
+        const asset: SelectedScanAsset = { uri: uploadUri, fileName, mimeType };
+        const res = await scanStripApi(apiBaseUrl, {
+          imageUri: asset.uri,
+          fileName: asset.fileName,
+          mimeType: asset.mimeType,
+          baseline,
+          labs,
+          signal: controller.signal,
+        });
+
+        if (res.aborted) {
+          setStatusNote(null);
+          return;
+        }
+        if (res.timedOut || res.error?.code === 'NETWORK_ERROR') {
+          if (res.detail) console.warn('[scan_http]', res.detail);
+          setStatusNote(stripDebugTags(res.detail || 'Could not reach the scanner. Please try again.'));
+          return;
+        }
+        onScanComplete(asset, res);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[scan_http]', msg);
+        setStatusNote('Could not prepare or upload this photo. Please try another photo.');
+      } finally {
+        abortRef.current = null;
+        setScanning(false);
+      }
     } finally {
-      abortRef.current = null;
-      setScanning(false);
+      busyRef.current = false;
+      setBusy(false);
     }
   };
 
   const handleClose = () => {
     abortRef.current?.abort();
     abortRef.current = null;
+    busyRef.current = false;
+    setBusy(false);
     setScanning(false);
     setStatusNote(null);
     onClose();
@@ -223,17 +244,27 @@ export function CameraScanModal({
             <View style={styles.actions}>
               <Pressable
                 onPress={() => void pickAndScan('camera')}
+                disabled={busy}
                 accessibilityRole="button"
-                style={styles.cameraBtn}
+                accessibilityState={{ disabled: busy }}
+                style={[styles.cameraBtn, busy && styles.btnBusy]}
               >
-                <Camera size={22} strokeWidth={1.9} color={colors.surface} />
-                <Text style={styles.cameraBtnText}>Open camera</Text>
+                {busy ? (
+                  <ActivityIndicator size="small" color={colors.surface} />
+                ) : (
+                  <Camera size={22} strokeWidth={1.9} color={colors.surface} />
+                )}
+                <Text style={styles.cameraBtnText}>
+                  {busy ? 'Opening camera…' : 'Open camera'}
+                </Text>
               </Pressable>
 
               <Pressable
                 onPress={() => void pickAndScan('library')}
+                disabled={busy}
                 accessibilityRole="button"
-                style={styles.libraryBtn}
+                accessibilityState={{ disabled: busy }}
+                style={[styles.libraryBtn, busy && styles.btnBusy]}
               >
                 <ImageIcon size={21} strokeWidth={1.85} color={colors.ink} />
                 <Text style={styles.libraryBtnText}>Choose from photos</Text>
@@ -334,6 +365,9 @@ const styles = StyleSheet.create({
     fontFamily: fonts.semibold,
     fontSize: 16,
     color: colors.ink,
+  },
+  btnBusy: {
+    opacity: 0.7,
   },
   loadingCard: {
     backgroundColor: colors.surfaceSubtle,

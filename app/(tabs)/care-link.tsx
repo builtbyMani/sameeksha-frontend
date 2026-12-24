@@ -16,6 +16,7 @@ import {
   FileText,
   HelpCircle,
   Phone,
+  X,
 } from 'lucide-react-native';
 import { RAMESH_BASELINE_MEDS, RAMESH_PATIENT } from '../../src/data/ramesh';
 import {
@@ -32,6 +33,7 @@ export default function MedicinesScreen() {
   const {
     addedStrips,
     topicalNotices,
+    clearTopicalNotice,
     egfr,
     potassium,
     setEgfr,
@@ -62,6 +64,7 @@ export default function MedicinesScreen() {
     try {
       await exportReconciliationPdf({
         addedStrips,
+        topicalNotices,
         egfr,
         potassium,
         evaluation,
@@ -123,7 +126,9 @@ export default function MedicinesScreen() {
             <Text style={styles.callBtnText}>Call doctor or pharmacist</Text>
           </Pressable>
         </View>
-      ) : hasLabDriftAlert ? (
+      ) : null}
+
+      {hasLabDriftAlert ? (
         <View style={styles.warnCard} accessibilityRole="alert">
           <View style={styles.alertHead}>
             <AlertTriangle size={22} strokeWidth={2} color={colors.warningInk} />
@@ -137,7 +142,9 @@ export default function MedicinesScreen() {
               : 'Recent lab results are flagged for review. Please check them with your doctor or pharmacist alongside regular medicines.'}
           </Text>
         </View>
-      ) : unassessedAdded.length > 0 ? (
+      ) : null}
+
+      {unassessedAdded.length > 0 ? (
         <View style={styles.unassessedCard} accessibilityRole="alert">
           <View style={styles.alertHead}>
             <HelpCircle size={22} strokeWidth={1.85} color={colors.unassessedInk} />
@@ -154,9 +161,20 @@ export default function MedicinesScreen() {
 
       {topicalNotices.map((notice) => (
         <View key={notice.brand} style={styles.topicalCard}>
-          <View style={styles.alertHead}>
-            <Droplets size={20} strokeWidth={1.85} color={colors.topicalInk} />
-            <Text style={styles.topicalTitle}>{notice.brand} — skin cream/gel</Text>
+          <View style={styles.topicalHeader}>
+            <View style={styles.topicalTitleRow}>
+              <Droplets size={20} strokeWidth={1.85} color={colors.topicalInk} />
+              <Text style={styles.topicalTitle}>{notice.brand} — skin cream/gel</Text>
+            </View>
+            <Pressable
+              onPress={() => clearTopicalNotice(notice.brand)}
+              hitSlop={12}
+              accessibilityRole="button"
+              accessibilityLabel={`Remove ${notice.brand}`}
+              style={styles.dismissBtn}
+            >
+              <X size={18} strokeWidth={1.75} color={colors.topicalInk} />
+            </Pressable>
           </View>
           <Text style={styles.alertBody}>
             Used on the skin rather than swallowed. Check with your pharmacist if you have
@@ -317,11 +335,31 @@ const styles = StyleSheet.create({
     fontSize: 19,
     color: colors.ink,
   },
+  topicalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  topicalTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    flex: 1,
+  },
   topicalTitle: {
     flex: 1,
     fontFamily: fonts.displaySemibold,
     fontSize: 18,
     color: colors.topicalInk,
+  },
+  dismissBtn: {
+    minWidth: 36,
+    minHeight: 36,
+    borderRadius: radii.pill,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   alertBody: {
     fontFamily: fonts.regular,

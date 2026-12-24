@@ -1,8 +1,14 @@
+import { Alert } from 'react-native';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import { RAMESH_BASELINE_MEDS, RAMESH_PATIENT } from '../data/ramesh';
 import { getDisplayCards, type NormalizedCard, type NormalizedEvaluation } from './apiAdapter';
 import { scrubLadip } from './scrub';
+
+export interface PdfTopicalNotice {
+  brand: string;
+  note?: string;
+}
 
 function esc(value: string): string {
   return scrubLadip(value)
@@ -26,20 +32,34 @@ function renderCardBlock(card: NormalizedCard): string {
   `;
 }
 
+function formatBannerText(banner: string): string {
+  const cleaned = scrubLadip(banner).trim();
+  if (!cleaned) return '';
+  if (cleaned === cleaned.toUpperCase() && cleaned.length > 6) {
+    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase();
+  }
+  return cleaned;
+}
+
 export function buildReconciliationHtml(params: {
   addedStrips: string[];
+  topicalNotices?: PdfTopicalNotice[];
   egfr: number;
   potassium: number;
   evaluation: NormalizedEvaluation | null;
 }): string {
-  const { addedStrips, egfr, potassium, evaluation } = params;
+  const { addedStrips, topicalNotices = [], egfr, potassium, evaluation } = params;
   const allCards = evaluation ? getDisplayCards(evaluation) : [];
   const missingLabs = evaluation?.missingLabsForCollapse || [];
   const emptyLine =
     missingLabs.length > 0
       ? `Some lab values are missing (${esc(missingLabs.join(', '))}). Please ask your doctor to review.`
+      : evaluation?.degraded || evaluation?.source !== 'backend_engine'
+      ? 'Basic offline check only. Please reconnect or review with your doctor or pharmacist.'
       : 'No new conflicts found alongside regular medicines.';
-  const unassessed = evaluation?.unassessed || [];
+  const unassessed = (evaluation?.unassessed || []).filter(
+    (u) => u.type !== 'topical_not_systemic'
+  );
   const dateStr = new Date().toISOString().slice(0, 10);
 
   return `<!DOCTYPE html>
@@ -82,6 +102,18 @@ export function buildReconciliationHtml(params: {
   <h2>New Medicines Checked (${addedStrips.length})</h2>
   <p>${addedStrips.length ? addedStrips.map(esc).join(', ') : 'None added.'}</p>
 
+  ${
+    topicalNotices.length
+      ? `<h2>Skin Creams / Gels (${topicalNotices.length})</h2>
+         <ul>${topicalNotices
+           .map(
+             (t) =>
+               `<li><strong>${esc(t.brand)}</strong>: ${esc(t.note || 'Applied on skin rather than swallowed.')}</li>`
+           )
+           .join('')}</ul>`
+      : ''
+  }
+
   <h2>Findings (${allCards.length})</h2>
   ${allCards.length ? allCards.map(renderCardBlock).join('') : `<p>${emptyLine}</p>`}
 
@@ -89,7 +121,7 @@ export function buildReconciliationHtml(params: {
     unassessed.length
       ? `<h2>Could Not Check (${unassessed.length})</h2>
          <ul>${unassessed
-           .map((u) => `<li><strong>${esc(u.input)}</strong>: ${esc(u.banner)}</li>`)
+           .map((u) => `<li><strong>${esc(u.input)}</strong>: ${esc(formatBannerText(u.banner))}</li>`)
            .join('')}</ul>`
       : ''
   }
@@ -108,6 +140,7 @@ export function buildReconciliationHtml(params: {
 
 export async function exportReconciliationPdf(params: {
   addedStrips: string[];
+  topicalNotices?: PdfTopicalNotice[];
   egfr: number;
   potassium: number;
   evaluation: NormalizedEvaluation | null;
@@ -115,11 +148,16 @@ export async function exportReconciliationPdf(params: {
   const html = buildReconciliationHtml(params);
   const { uri } = await Print.printToFileAsync({ html });
   const canShare = await Sharing.isAvailableAsync();
-  if (canShare) {
-    await Sharing.shareAsync(uri, {
-      mimeType: 'application/pdf',
-      dialogTitle: 'Share Medicine Check Summary (PDF)',
-      UTI: 'com.adobe.pdf',
-    });
+  if (!canShare) {
+    Alert.alert(
+      'Sharing unavailable',
+      'Your device cannot open the share sheet for this PDF right now.'
+    );
+    return;
   }
+  await Sharing.shareAsync(uri, {
+    mimeType: 'application/pdf',
+    dialogTitle: 'Share Medicine Check Summary (PDF)',
+    UTI: 'com.adobe.pdf',
+  });
 }

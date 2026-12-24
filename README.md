@@ -7,8 +7,8 @@ Mobile app (Expo, React Native, TypeScript, Expo Router) for checking medicine i
 - **Home (`app/(tabs)/index.tsx`)** — Scan a medicine strip (`expo-camera` / `expo-image-picker`), search by brand or salt, toggle common medicines, review plain-English warnings with collapsible doctor/pharmacist details, and ask questions by voice (`en-IN` / `te-IN`).
 - **Compare (`app/(tabs)/sandbox.tsx`)** — Compare 2 to 5 medicines together with client-side privacy guard against names, phone numbers, and IDs.
 - **Medicines (`app/(tabs)/care-link.tsx`)** — View regular daily medicines, adjust kidney test reading (`eGFR`) with threshold haptics, inspect kidney trend chart (`react-native-svg`), and export a printable PDF summary (`expo-print` + `expo-sharing`).
-- **Confirm-before-evaluate strip scan** — Resizes captured images to `<= 1600px` and re-POSTs confirmed brands to the stateless `/api/v1/demo/scan-strip` endpoint (20 s timeout).
-- **Voice assistant (`src/components/VoiceAssistantBar.tsx`)** — Push-to-talk recording (`expo-audio`, max 25 s / 2 MiB), locked English & Telugu quick-ask chips, 900 ms server TTS vs native `expo-speech` race, PHI-free payloads, and strict on-screen confirmation gating.
+- **Confirm-before-evaluate strip scan** — Resizes captured images to `<= 1600px` and re-POSTs confirmed brands to the stateless `/api/v1/demo/scan-strip` endpoint (30 s timeout).
+- **Voice assistant (`src/components/VoiceAssistantBar.tsx`)** — Push-to-talk recording (`expo-audio`, max 25 s / 2 MiB), locked English & Telugu quick-ask chips, 6 s server TTS vs native `expo-speech` race, PHI-free payloads, and strict on-screen confirmation gating.
 
 ## Backend Endpoints Used
 
@@ -49,5 +49,7 @@ npx expo config --type public
 
 ## Notes
 
+- **HTTPS for standalone Android builds:** Android 9+ release/dev-client builds block cleartext `http://` traffic by default. Serve the backend over HTTPS using Cloudflare Quick Tunnel (`cloudflared tunnel --url http://127.0.0.1:8000`) or Hugging Face Spaces Docker (16 GB RAM).
+- **Repository separation:** Keep the Python backend (`sameeksha-main/`) ignored in `.gitignore` and separate from Metro/EAS bundles so Python files and large SQLite databases are never packaged into mobile builds.
 - Offline fallback evaluates a small built-in rule set and does not replace live backend database checks.
 - Clinical guidance only — always confirm medicine changes with a doctor or pharmacist.

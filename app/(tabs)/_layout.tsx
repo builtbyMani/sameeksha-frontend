@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -12,32 +13,57 @@ import {
 import { Tabs } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
+  AlertTriangle,
   CheckCircle2,
   GitCompareArrows,
   Pill,
   ScanLine,
   Settings,
+  WifiOff,
   X,
 } from 'lucide-react-native';
+import type { NormalizedHealth } from '../../src/lib/apiAdapter';
+import { fetchBackendHealth } from '../../src/lib/apiClient';
 import { useAppState } from '../../src/state/AppContext';
 import { colors, fonts, layout, radii, spacing } from '../../src/theme/tokens';
 
 function BrandHeader() {
   const insets = useSafeAreaInsets();
-  const { health, apiBaseUrl, setApiBaseUrl, refreshHealth } = useAppState();
+  const { health, apiBaseUrl, setApiBaseUrl } = useAppState();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [draftUrl, setDraftUrl] = useState(apiBaseUrl);
+  const [checking, setChecking] = useState(false);
+  const [draftHealth, setDraftHealth] = useState<NormalizedHealth | null>(null);
 
-  const isOnline = health.reachable && health.status === 'ready';
-  const dotColor = isOnline ? colors.safeInk : colors.warningAccent;
+  const displayedHealth = draftHealth || health;
+  const isOnline = displayedHealth.reachable && displayedHealth.status === 'ready';
+  const isDegraded = displayedHealth.reachable && displayedHealth.status !== 'ready';
+  const dotColor =
+    health.reachable && health.status === 'ready'
+      ? colors.safeInk
+      : colors.warningAccent;
 
   const openSettings = () => {
     setDraftUrl(apiBaseUrl);
+    setDraftHealth(null);
+    setChecking(false);
     setSettingsOpen(true);
+  };
+
+  const handleCheckDraft = async () => {
+    if (checking) return;
+    setChecking(true);
+    try {
+      const checked = await fetchBackendHealth(draftUrl);
+      setDraftHealth(checked);
+    } finally {
+      setChecking(false);
+    }
   };
 
   const saveSettings = () => {
     setApiBaseUrl(draftUrl);
+    setDraftHealth(null);
     setSettingsOpen(false);
   };
 
@@ -100,19 +126,31 @@ function BrandHeader() {
               style={[
                 styles.statusCard,
                 {
-                  backgroundColor: isOnline ? colors.pastelMint : colors.pastelSand,
-                  borderColor: isOnline ? colors.pastelMintBorder : colors.pastelSandBorder,
+                  backgroundColor: isOnline
+                    ? colors.pastelMint
+                    : isDegraded
+                    ? colors.warningBg
+                    : colors.pastelSand,
+                  borderColor: isOnline
+                    ? colors.pastelMintBorder
+                    : isDegraded
+                    ? colors.warningBorder
+                    : colors.pastelSandBorder,
                 },
               ]}
             >
-              <CheckCircle2
-                size={18}
-                strokeWidth={1.85}
-                color={isOnline ? colors.safeInk : colors.inkSecondary}
-              />
+              {isOnline ? (
+                <CheckCircle2 size={18} strokeWidth={1.85} color={colors.safeInk} />
+              ) : isDegraded ? (
+                <AlertTriangle size={18} strokeWidth={1.85} color={colors.warningInk} />
+              ) : (
+                <WifiOff size={18} strokeWidth={1.85} color={colors.inkSecondary} />
+              )}
               <Text style={styles.statusCopy}>
                 {isOnline
                   ? 'Connected for full medicine checks and strip scanning.'
+                  : isDegraded
+                  ? 'Connected, but full medicine database or scanner is limited.'
                   : 'Working offline with basic built-in checks.'}
               </Text>
             </View>
@@ -121,7 +159,10 @@ function BrandHeader() {
               <Text style={styles.inputLabel}>Server address</Text>
               <TextInput
                 value={draftUrl}
-                onChangeText={setDraftUrl}
+                onChangeText={(val) => {
+                  setDraftUrl(val);
+                  if (draftHealth) setDraftHealth(null);
+                }}
                 autoCapitalize="none"
                 autoCorrect={false}
                 placeholder="http://192.168.1.10:8000"
@@ -136,12 +177,18 @@ function BrandHeader() {
             <View style={styles.actions}>
               <Pressable
                 onPress={() => {
-                  void refreshHealth();
+                  void handleCheckDraft();
                 }}
+                disabled={checking}
                 accessibilityRole="button"
+                accessibilityState={{ busy: checking }}
                 style={styles.secondaryBtn}
               >
-                <Text style={styles.secondaryBtnText}>Check again</Text>
+                {checking ? (
+                  <ActivityIndicator size="small" color={colors.ink} />
+                ) : (
+                  <Text style={styles.secondaryBtnText}>Check again</Text>
+                )}
               </Pressable>
               <Pressable
                 onPress={saveSettings}

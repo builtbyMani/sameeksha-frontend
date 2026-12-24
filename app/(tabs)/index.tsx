@@ -66,6 +66,10 @@ export default function HomeScreen() {
   );
 
   const hasAdditions = addedStrips.length > 0 || topicalNotices.length > 0;
+  const voiceRegimenBrands = useMemo(
+    () => [...RAMESH_BASELINE_BRANDS, ...addedStrips],
+    [addedStrips]
+  );
 
   const isChipSelected = (chip: string) =>
     addedStrips.some((s) => s.toLowerCase() === chip.toLowerCase()) ||
@@ -75,7 +79,7 @@ export default function HomeScreen() {
     const count = addedStrips.length + topicalNotices.length;
     Alert.alert(
       'Clear checked medicines?',
-      `Remove ${count} added medicine${count === 1 ? '' : 's'} and return to ${RAMESH_PATIENT.displayName}'s regular list.`,
+      `Remove ${count} added medicine${count === 1 ? '' : 's'}, clear scan state, reset the kidney test reading to ${RAMESH_PATIENT.defaultLabs.egfr}, and return to ${RAMESH_PATIENT.displayName}'s regular list.`,
       [
         { text: 'Keep', style: 'cancel' },
         {
@@ -83,6 +87,9 @@ export default function HomeScreen() {
           style: 'destructive',
           onPress: () => {
             void Haptics.selectionAsync().catch(() => {});
+            setScanResult(null);
+            setPendingAsset(null);
+            setConfirmOpen(false);
             resetBaseline();
           },
         },
@@ -167,7 +174,11 @@ export default function HomeScreen() {
       });
       setScanResult(res);
       if (res.status === 'EVALUATED') {
-        res.matchedAll.forEach((m) => addStrip(m.brand));
+        if (res.matchedAll.length > 0) {
+          res.matchedAll.forEach((m) => addStrip(m.brand));
+        } else if (res.topicalNotAssessed.length === 0) {
+          brands.forEach((b) => addStrip(b));
+        }
         recordTopicalItems(res);
         setLastScan({
           brand: res.matchedAll[0]?.brand || brands[0],
@@ -329,7 +340,7 @@ export default function HomeScreen() {
 
         <VoiceAssistantBar
           apiBaseUrl={apiBaseUrl}
-          regimenBrands={RAMESH_BASELINE_BRANDS}
+          regimenBrands={voiceRegimenBrands}
           lastScan={lastScan}
           labs={{ egfr, potassium }}
           onRequireConfirm={scanResult ? () => setConfirmOpen(true) : undefined}

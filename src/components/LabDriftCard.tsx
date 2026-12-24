@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import Slider from '@react-native-community/slider';
 import * as Haptics from 'expo-haptics';
@@ -11,6 +11,10 @@ interface Props {
 
 export function LabDriftCard({ egfr, onChangeEgfr }: Props) {
   const prevRef = useRef(egfr);
+
+  useEffect(() => {
+    prevRef.current = egfr;
+  }, [egfr]);
   const isLow = egfr < 30;
   const isCaution = egfr >= 30 && egfr < 45;
 

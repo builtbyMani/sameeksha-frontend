@@ -79,8 +79,8 @@ export const VOICE_CHIPS: Record<VoiceLanguage, VoiceChip[]> = {
 };
 
 export const VOICE_CACHE_CAP = 24;
-export const VOICE_TTS_RACE_MS = 2800;
-export const VOICE_STT_TIMEOUT_MS = 6500;
+export const VOICE_TTS_RACE_MS = 6000;
+export const VOICE_STT_TIMEOUT_MS = 10000;
 export const VOICE_QUERY_TIMEOUT_MS = 8000;
 export const VOICE_MAX_AUDIO_BYTES = 2 * 1024 * 1024;
 export const VOICE_MAX_RECORD_MS = 25_000;
@@ -144,6 +144,18 @@ export function buildVoiceCacheKey(params: {
     `${params.labs.egfr}|${params.labs.potassium}|${params.labs.inr ?? ''}`,
     params.transcript.trim(),
   ].join('::');
+}
+
+export function getVoiceCacheEntry(
+  cache: Map<string, VoiceQueryResponse>,
+  key: string
+): VoiceQueryResponse | undefined {
+  const value = cache.get(key);
+  if (value === undefined) return undefined;
+  // Refresh LRU recency on hit
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
 }
 
 export function setVoiceCacheEntry(

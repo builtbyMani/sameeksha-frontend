@@ -31,3 +31,6 @@ yarn-error.*
 
 # Internal planning scratch
 .planning/
+
+# Separate Python backend (never bundle with Metro/EAS)
+sameeksha-main/

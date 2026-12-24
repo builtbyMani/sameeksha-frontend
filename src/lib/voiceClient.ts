@@ -1,4 +1,5 @@
-import { File, Paths } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
+import { parseApiError } from './apiAdapter';
 import { normalizeBaseUrl } from './apiClient';
 import {
   buildVoiceQueryPayload,
@@ -13,8 +14,55 @@ import {
   type VoiceQueryResponse,
 } from './voiceLogic';
 
-const TTS_TIMEOUT_MS = 5000;
+const TTS_TIMEOUT_MS = 9000;
 const HEALTH_TIMEOUT_MS = 3500;
+const TTS_CACHE_PREFIX = 'sanjeevani-tts-';
+let lastTtsCacheUri: string | null = null;
+
+function extractVoiceErrorDetail(status: number, body: unknown): string {
+  if (body && typeof body === 'object') {
+    const rec = body as Record<string, unknown>;
+    if (Array.isArray(rec.detail)) {
+      return parseApiError(status, body).message;
+    }
+    if (typeof rec.detail === 'string' && rec.detail.trim()) return rec.detail.trim();
+    if (typeof rec.reason === 'string' && rec.reason.trim()) return rec.reason.trim();
+    if (typeof rec.error === 'string' && rec.error.trim()) return rec.error.trim();
+  }
+  return parseApiError(status, body).message;
+}
+
+function cleanupOldTtsFiles(keepUri?: string): void {
+  // Remove previous tracked file first
+  if (lastTtsCacheUri && lastTtsCacheUri !== keepUri) {
+    try {
+      const oldFile = new File(lastTtsCacheUri);
+      if (oldFile.exists) oldFile.delete();
+    } catch {
+      // Best-effort cleanup only.
+    }
+    lastTtsCacheUri = null;
+  }
+  // Sweep any leftover files from prior sessions if Directory listing is available.
+  try {
+    const cacheDir = new Directory(Paths.cache);
+    if (typeof cacheDir.list !== 'function') return;
+    for (const item of cacheDir.list()) {
+      if (item instanceof File && item.name.startsWith(TTS_CACHE_PREFIX)) {
+        if (keepUri && item.uri === keepUri) continue;
+        if (/\.(mp3|wav)$/i.test(item.name)) {
+          try {
+            item.delete();
+          } catch {
+            // ignore individual delete errors
+          }
+        }
+      }
+    }
+  } catch {
+    // Directory listing may be unavailable in test mocks or restricted sandboxes.
+  }
+}
 
 async function fetchWithTimeout(
   url: string,
@@ -100,13 +148,13 @@ export async function queryVoiceApi(
       params.signal
     );
     if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
+      let errBody: unknown = null;
       try {
-        const errBody = (await res.json()) as { detail?: string; error?: string };
-        detail = errBody.detail || errBody.error || detail;
+        errBody = await res.json();
       } catch {
         // non-JSON error body
       }
+      const detail = extractVoiceErrorDetail(res.status, errBody);
       console.warn('[query_http]', res.status, detail);
       return { data: null, errorDetail: `[query_http ${res.status}] ${detail}` };
     }
@@ -158,13 +206,13 @@ export async function transcribeVoiceApi(
       params.signal
     );
     if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
+      let errBody: unknown = null;
       try {
-        const errBody = (await res.json()) as { reason?: string; error?: string; detail?: string };
-        detail = errBody.detail || errBody.reason || errBody.error || detail;
+        errBody = await res.json();
       } catch {
         // non-JSON body
       }
+      const detail = extractVoiceErrorDetail(res.status, errBody);
       console.warn('[stt_http]', res.status, detail);
       return {
         transcript: null,
@@ -186,6 +234,9 @@ export async function transcribeVoiceApi(
     }
     return { transcript: text, provider, status: res.status, errorDetail: null };
   } catch (err) {
+    if (params.signal?.aborted) {
+      return { transcript: null, provider: null, status: null, errorDetail: null };
+    }
     const isAbort = err instanceof Error && err.name === 'AbortError';
     console.warn('[stt_http]', isAbort ? 'timeout' : 'network', err instanceof Error ? err.message : String(err));
     return {
@@ -231,13 +282,13 @@ export async function synthesizeVoiceApi(
       params.signal
     );
     if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
+      let errBody: unknown = null;
       try {
-        const errBody = (await res.json()) as { reason?: string; error?: string; detail?: string };
-        detail = errBody.detail || errBody.reason || errBody.error || detail;
+        errBody = await res.json();
       } catch {
         // non-JSON body
       }
+      const detail = extractVoiceErrorDetail(res.status, errBody);
       console.warn('[tts_http]', res.status, detail);
       return {
         uri: null,
@@ -247,7 +298,15 @@ export async function synthesizeVoiceApi(
     }
 
     const provider = res.headers.get('X-Voice-Provider');
-    const contentType = res.headers.get('Content-Type') || 'audio/mpeg';
+    const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
+    if (!contentType.startsWith('audio/')) {
+      console.warn('[tts_http] unexpected content-type:', contentType || '(missing)');
+      return {
+        uri: null,
+        provider,
+        errorDetail: `[tts_http] Unexpected response type (${contentType || 'unknown'})`,
+      };
+    }
     const ext = contentType.includes('wav') ? 'wav' : 'mp3';
     const buf = await res.arrayBuffer();
     if (!buf.byteLength) {
@@ -255,8 +314,10 @@ export async function synthesizeVoiceApi(
       return { uri: null, provider, errorDetail: '[tts_http] Empty audio response' };
     }
 
-    const target = new File(Paths.cache, `sanjeevani-tts-${Date.now()}.${ext}`);
-    target.write(new Uint8Array(buf));
+    cleanupOldTtsFiles();
+    const target = new File(Paths.cache, `${TTS_CACHE_PREFIX}${Date.now()}.${ext}`);
+    await target.write(new Uint8Array(buf));
+    lastTtsCacheUri = target.uri;
     return { uri: target.uri, provider, errorDetail: null };
   } catch (err) {
     if (params.signal?.aborted) {

@@ -71,6 +71,8 @@ function levenshtein(a: string, b: string): number {
   return prev[b.length];
 }
 
+const OVERLAY_ALIAS_MAP = new Map<string, SearchItem>();
+
 function buildIndex(): SearchItem[] {
   const items: SearchItem[] = [];
   const seen = new Set<string>();
@@ -119,7 +121,7 @@ function buildIndex(): SearchItem[] {
     const aliases = entry.aliases || [];
     const baseKeys = [norm(entry.brand), ...aliases.map(norm)];
     for (const s of baseSalts) baseKeys.push(norm(s.inn));
-    push({
+    const baseItem: SearchItem = {
       name: entry.brand,
       kind: 'overlay',
       salts: baseSalts,
@@ -128,7 +130,13 @@ function buildIndex(): SearchItem[] {
       sourceLabel: 'ocr_curated_overlay',
       note: entry.note,
       searchKeys: Array.from(new Set(baseKeys)),
-    });
+    };
+    push(baseItem);
+    OVERLAY_ALIAS_MAP.set(norm(entry.brand), baseItem);
+    for (const alias of aliases) {
+      const ak = norm(alias);
+      if (ak && !OVERLAY_ALIAS_MAP.has(ak)) OVERLAY_ALIAS_MAP.set(ak, baseItem);
+    }
     for (const variant of entry.variants || []) {
       const vSalts: SearchSalt[] = (variant.salts || []).map((s) => ({
         inn: s.inn,
@@ -136,7 +144,7 @@ function buildIndex(): SearchItem[] {
         note: s.note,
       }));
       const vKeys = [norm(variant.name), norm(entry.brand), ...vSalts.map((s) => norm(s.inn))];
-      push({
+      const variantItem: SearchItem = {
         name: variant.name,
         kind: 'overlay',
         salts: vSalts,
@@ -145,7 +153,9 @@ function buildIndex(): SearchItem[] {
         sourceLabel: 'ocr_curated_overlay',
         note: variant.note,
         searchKeys: Array.from(new Set(vKeys)),
-      });
+      };
+      push(variantItem);
+      OVERLAY_ALIAS_MAP.set(norm(variant.name), variantItem);
     }
   }
 
@@ -218,13 +228,18 @@ export function fuzzySearchSeed(query: string, limit = 8): SearchItem[] {
 
 /**
  * Look up curated overlay metadata (e.g. Volini Gel -> systemic: false, verify_always: true).
+ * Matches exact brand names, variant names, and curated aliases (excludes raw salt INNs).
  */
 export function lookupOverlayEntry(name: string): SearchItem | null {
   const target = norm(name);
   if (!target) return null;
+  const direct = OVERLAY_ALIAS_MAP.get(target);
+  if (direct) return direct;
+  // Fall back to explicit searchKeys match excluding single-ingredient salt keys when possible.
   for (const item of INDEX) {
     if (item.kind !== 'overlay') continue;
-    if (norm(item.name) === target || item.searchKeys[0] === target) return item;
+    const saltKeys = new Set(item.salts.map((s) => norm(s.inn)));
+    if (item.searchKeys.some((k) => k === target && !saltKeys.has(k))) return item;
   }
   return null;
 }

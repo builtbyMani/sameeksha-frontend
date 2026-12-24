@@ -335,6 +335,8 @@ const styles = StyleSheet.create({
     fontFamily: fonts.semibold,
     fontSize: 16,
     color: colors.surface,
+    flexShrink: 1,
+    textAlign: 'center',
   },
   waveRow: {
     flexDirection: 'row',

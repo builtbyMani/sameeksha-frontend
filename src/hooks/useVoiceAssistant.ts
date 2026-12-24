@@ -18,6 +18,7 @@ import {
 import {
   buildVoiceCacheKey,
   formatVoiceProvider,
+  getVoiceCacheEntry,
   setVoiceCacheEntry,
   VOICE_CHIPS,
   VOICE_MAX_AUDIO_BYTES,
@@ -70,22 +71,42 @@ export function useVoiceAssistant({
   const playGenRef = useRef(0);
   const recordGenRef = useRef(0);
   const queryAbortRef = useRef<AbortController | null>(null);
+  const sttAbortRef = useRef<AbortController | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
+  const playbackSubRef = useRef<{ remove: () => void } | null>(null);
+  const playbackSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const maxRecordTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   const recordingActiveRef = useRef(false);
+  const submittingRef = useRef(false);
+
+  const clearPlaybackHandles = useCallback(() => {
+    if (playbackSubRef.current) {
+      try {
+        playbackSubRef.current.remove();
+      } catch {
+        // Subscription may already be removed.
+      }
+      playbackSubRef.current = null;
+    }
+    if (playbackSafetyTimerRef.current) {
+      clearTimeout(playbackSafetyTimerRef.current);
+      playbackSafetyTimerRef.current = null;
+    }
+  }, []);
 
   const cancelSpeech = useCallback(() => {
     playGenRef.current += 1;
     ttsAbortRef.current?.abort();
     ttsAbortRef.current = null;
+    clearPlaybackHandles();
     try {
       player.pause();
     } catch {
       // Player may already be stopped/released.
     }
     void Speech.stop().catch(() => {});
-  }, [player]);
+  }, [clearPlaybackHandles, player]);
 
   const stopRecordingTimer = useCallback(() => {
     if (maxRecordTimerRef.current) {
@@ -94,23 +115,30 @@ export function useVoiceAssistant({
     }
   }, []);
 
-  // Prewarm + 25s health keep-alive
+  const cancelActiveRecording = useCallback(() => {
+    stopRecordingTimer();
+    recordGenRef.current += 1;
+    sttAbortRef.current?.abort();
+    sttAbortRef.current = null;
+    submittingRef.current = false;
+    if (recordingActiveRef.current) {
+      recordingActiveRef.current = false;
+      void recorder.stop().catch(() => {});
+    }
+  }, [recorder, stopRecordingTimer]);
+
+  // Prewarm + initial health check on mount / baseUrl change (no dead 25s background poll).
   useEffect(() => {
     mountedRef.current = true;
     void prewarmVoice(apiBaseUrl);
     void fetchVoiceHealth(apiBaseUrl).then((h) => {
       if (mountedRef.current) setHealth(h);
     });
-    const ping = setInterval(() => {
-      void fetchVoiceHealth(apiBaseUrl).then((h) => {
-        if (mountedRef.current) setHealth(h);
-      });
-    }, 25_000);
     return () => {
       mountedRef.current = false;
-      clearInterval(ping);
       stopRecordingTimer();
       queryAbortRef.current?.abort();
+      sttAbortRef.current?.abort();
       cancelSpeech();
       if (recordingActiveRef.current) {
         recordingActiveRef.current = false;
@@ -120,25 +148,49 @@ export function useVoiceAssistant({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [apiBaseUrl]);
 
-  // Prefetch the 3 locked chip answers whenever state or language changes
+  const regimenKey = regimenBrands.join(',');
+  const scanBrand = lastScan?.brand ?? null;
+  const scanStatus = lastScan?.status ?? null;
+  const scanConfirmed = lastScan?.confirmed ?? null;
+  const scanTier = lastScan?.tier;
+  const labEgfr = labs.egfr;
+  const labPotassium = labs.potassium;
+  const labInr = labs.inr;
+
+  // Prefetch the 3 locked chip answers whenever primitive state or language changes
   useEffect(() => {
     const controller = new AbortController();
+    const stableBrands = regimenKey ? regimenKey.split(',') : [];
+    const stableScan: VoiceLastScan | null =
+      scanBrand && scanStatus && scanConfirmed !== null
+        ? {
+            brand: scanBrand,
+            status: scanStatus,
+            confirmed: scanConfirmed,
+            ...(scanTier ? { tier: scanTier } : {}),
+          }
+        : null;
+    const stableLabs: VoiceLabs = {
+      egfr: labEgfr,
+      potassium: labPotassium,
+      ...(labInr !== undefined ? { inr: labInr } : {}),
+    };
     const chips = VOICE_CHIPS[language];
     for (const chip of chips) {
       const key = buildVoiceCacheKey({
         transcript: chip.transcript,
         language,
-        regimenBrands,
-        lastScan,
-        labs,
+        regimenBrands: stableBrands,
+        lastScan: stableScan,
+        labs: stableLabs,
       });
       if (cacheRef.current.has(key)) continue;
       void queryVoiceApi(apiBaseUrl, {
         transcript: chip.transcript,
         language,
-        regimenBrands,
-        lastScan,
-        labs,
+        regimenBrands: stableBrands,
+        lastScan: stableScan,
+        labs: stableLabs,
         signal: controller.signal,
       }).then((res) => {
         if (res.data && !controller.signal.aborted) {
@@ -147,7 +199,18 @@ export function useVoiceAssistant({
       });
     }
     return () => controller.abort();
-  }, [apiBaseUrl, language, regimenBrands, lastScan, labs]);
+  }, [
+    apiBaseUrl,
+    language,
+    regimenKey,
+    scanBrand,
+    scanStatus,
+    scanConfirmed,
+    scanTier,
+    labEgfr,
+    labPotassium,
+    labInr,
+  ]);
 
   const speakWithRace = useCallback(
     async (text: string, lang: VoiceLanguage) => {
@@ -218,37 +281,51 @@ export function useVoiceAssistant({
         }
         race.winner = 'server';
         setProviderBadge(formatVoiceProvider(tts.provider));
+        let fellBack = false;
+        const finishPlayback = () => {
+          clearPlaybackHandles();
+          if (myGen === playGenRef.current && mountedRef.current) setPhase('idle');
+        };
+        const fallbackOnPlaybackError = (msg: string) => {
+          if (fellBack || myGen !== playGenRef.current || !mountedRef.current) return;
+          fellBack = true;
+          clearPlaybackHandles();
+          try {
+            player.pause();
+          } catch {
+            // ignore pause errors during error recovery
+          }
+          void speakLocalFallback(msg);
+        };
+
         try {
           await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
           if (myGen !== playGenRef.current || !mountedRef.current) return;
+          clearPlaybackHandles();
+          playbackSubRef.current = player.addListener('playbackStatusUpdate', (status) => {
+            if (myGen !== playGenRef.current || !mountedRef.current) {
+              clearPlaybackHandles();
+              return;
+            }
+            if (status.error) {
+              console.warn('[playback]', status.error);
+              fallbackOnPlaybackError(status.error);
+              return;
+            }
+            if (status.didJustFinish) {
+              finishPlayback();
+            }
+          });
           player.replace({ uri: tts.uri });
           player.play();
         } catch (playErr) {
-          console.warn(
-            '[playback]',
-            playErr instanceof Error ? playErr.message : String(playErr)
-          );
-          await speakLocalFallback('[playback] expo-audio failed');
+          const msg = playErr instanceof Error ? playErr.message : String(playErr);
+          console.warn('[playback]', msg);
+          fallbackOnPlaybackError(msg);
           return;
         }
-        const watch = setInterval(() => {
-          if (myGen !== playGenRef.current || !mountedRef.current) {
-            clearInterval(watch);
-            return;
-          }
-          if (
-            !player.playing &&
-            player.currentTime > 0 &&
-            player.duration > 0 &&
-            player.currentTime >= player.duration - 0.15
-          ) {
-            clearInterval(watch);
-            setPhase('idle');
-          }
-        }, 250);
-        setTimeout(() => {
-          clearInterval(watch);
-          if (myGen === playGenRef.current && mountedRef.current) setPhase('idle');
+        playbackSafetyTimerRef.current = setTimeout(() => {
+          finishPlayback();
         }, 30_000);
       } catch (err) {
         clearTimeout(timer);
@@ -258,7 +335,7 @@ export function useVoiceAssistant({
         }
       }
     },
-    [apiBaseUrl, cancelSpeech, player]
+    [apiBaseUrl, cancelSpeech, clearPlaybackHandles, player]
   );
 
   const runVoiceQuery = useCallback(
@@ -267,6 +344,7 @@ export function useVoiceAssistant({
       if (!clean) return;
       const activeLang = langOverride || language;
 
+      cancelActiveRecording();
       cancelSpeech();
       queryAbortRef.current?.abort();
       const abort = new AbortController();
@@ -283,7 +361,7 @@ export function useVoiceAssistant({
         labs,
       });
 
-      const cached = cacheRef.current.get(key);
+      const cached = getVoiceCacheEntry(cacheRef.current, key);
       if (cached) {
         setAnswer(cached);
         if (cached.requiresScreenConfirm) onRequireConfirm?.();
@@ -302,12 +380,12 @@ export function useVoiceAssistant({
       });
       if (abort.signal.aborted || !mountedRef.current) return;
       if (!res.data) {
+        if (res.errorDetail) console.warn('[voice_query]', res.errorDetail);
         setPhase('idle');
         setErrorNote(
-          res.errorDetail ||
-            (activeLang === 'te-IN'
-              ? 'ఇప్పుడు సమాధానం పొందలేకపోయాము. [query_http]'
-              : 'Could not reach the voice service right now. [query_http]')
+          activeLang === 'te-IN'
+            ? 'ఇప్పుడు సమాధానం పొందలేకపోయాము. దయచేసి మళ్లీ ప్రయత్నించండి.'
+            : 'Could not reach the voice service right now. Please try again.'
         );
         return;
       }
@@ -318,47 +396,71 @@ export function useVoiceAssistant({
       if (res.data.requiresScreenConfirm) onRequireConfirm?.();
       void speakWithRace(res.data.spokenText, res.data.language);
     },
-    [apiBaseUrl, cancelSpeech, labs, language, lastScan, onRequireConfirm, regimenBrands, speakWithRace]
+    [apiBaseUrl, cancelActiveRecording, cancelSpeech, labs, language, lastScan, onRequireConfirm, regimenBrands, speakWithRace]
   );
 
   const askChip = useCallback(
     (chipTranscript: string) => {
+      cancelActiveRecording();
       void runVoiceQuery(chipTranscript, language);
     },
-    [language, runVoiceQuery]
+    [cancelActiveRecording, language, runVoiceQuery]
   );
 
   const stopAndSubmitRecording = useCallback(async () => {
     stopRecordingTimer();
-    recordGenRef.current += 1;
+    if (submittingRef.current) return;
     if (!recordingActiveRef.current) {
       setPhase('idle');
       return;
     }
+    const myGen = ++recordGenRef.current;
     recordingActiveRef.current = false;
+    submittingRef.current = true;
     setPhase('checking');
     setErrorNote(null);
 
     let uri: string | null = null;
     try {
       await recorder.stop();
-      await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
       uri = recorder.uri || recorder.getStatus().url || null;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn('[record_stop]', msg);
-      if (mountedRef.current) {
+      submittingRef.current = false;
+      if (myGen === recordGenRef.current && mountedRef.current) {
         setPhase('idle');
-        setErrorNote(`Could not stop recording (${msg}). [record_stop]`);
+        setErrorNote(
+          language === 'te-IN'
+            ? 'రికార్డింగ్ ఆపలేకపోయాము. దయచేసి మళ్లీ ప్రయత్నించండి.'
+            : 'Could not stop recording. Please try again or tap a quick question.'
+        );
       }
+      return;
+    }
+
+    // Separate audio mode reset so a failure never discards a valid recorded file.
+    try {
+      await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
+    } catch (modeErr) {
+      console.warn('[record_stop] audio mode reset failed', modeErr instanceof Error ? modeErr.message : String(modeErr));
+    }
+
+    if (myGen !== recordGenRef.current || !mountedRef.current) {
+      submittingRef.current = false;
       return;
     }
 
     if (!uri) {
       console.warn('[record_stop] empty uri');
+      submittingRef.current = false;
       if (mountedRef.current) {
         setPhase('idle');
-        setErrorNote('No audio file was saved. Please try again or tap a quick question. [record_stop]');
+        setErrorNote(
+          language === 'te-IN'
+            ? 'ఆడియో సేవ్ కాలేదు. దయచేసి మళ్లీ ప్రయత్నించండి.'
+            : 'No audio file was saved. Please try again or tap a quick question.'
+        );
       }
       return;
     }
@@ -366,31 +468,47 @@ export function useVoiceAssistant({
     try {
       const info = new File(uri).info();
       if (typeof info.size === 'number' && info.size > VOICE_MAX_AUDIO_BYTES) {
+        console.warn('[record_stop] exceeded size limit', info.size);
+        submittingRef.current = false;
         setPhase('idle');
-        setErrorNote('Recording exceeded 2 MB. Please keep your question short. [record_stop]');
+        setErrorNote(
+          language === 'te-IN'
+            ? 'రికార్డింగ్ చాలా పెద్దదిగా ఉంది. దయచేసి చిన్న ప్రశ్న అడగండి.'
+            : 'Recording was too long. Please keep your question short and try again.'
+        );
         return;
       }
     } catch {
       // Proceed to upload if file.info() is unavailable on this platform.
     }
 
+    sttAbortRef.current?.abort();
+    const sttAbort = new AbortController();
+    sttAbortRef.current = sttAbort;
+    const submitLang = language;
+
     const stt = await transcribeVoiceApi(apiBaseUrl, {
       audioUri: uri,
       mimeType: 'audio/mp4',
       fileName: 'voice.m4a',
-      language,
+      language: submitLang,
+      signal: sttAbort.signal,
     });
-    if (!mountedRef.current) return;
+    if (sttAbortRef.current === sttAbort) sttAbortRef.current = null;
+    submittingRef.current = false;
+    if (sttAbort.signal.aborted || myGen !== recordGenRef.current || !mountedRef.current) return;
     if (!stt.transcript) {
+      if (stt.errorDetail) console.warn('[stt_http]', stt.errorDetail);
       setPhase('idle');
       setErrorNote(
-        stt.errorDetail ||
-          'Could not transcribe speech. Please tap a quick question below. [stt_http]'
+        submitLang === 'te-IN'
+          ? 'మీ మాటలను అర్థం చేసుకోలేకపోయాము. దయచేసి దిగువ ప్రశ్నను నొక్కండి.'
+          : 'Could not transcribe speech. Please try again or tap a quick question below.'
       );
       return;
     }
     setProviderBadge(formatVoiceProvider(stt.provider));
-    await runVoiceQuery(stt.transcript, language);
+    await runVoiceQuery(stt.transcript, submitLang);
   }, [apiBaseUrl, language, recorder, runVoiceQuery, stopRecordingTimer]);
 
   const toggleMic = useCallback(async () => {
@@ -418,7 +536,11 @@ export function useVoiceAssistant({
       const msg = err instanceof Error ? err.message : String(err);
       console.warn('[mic_permission]', msg);
       if (mountedRef.current) {
-        setErrorNote(`Microphone permission check failed (${msg}). [mic_permission]`);
+        setErrorNote(
+          language === 'te-IN'
+            ? 'మైక్రోఫోన్ అనుమతిని తనిఖీ చేయలేకపోయాము. దయచేసి మళ్లీ ప్రయత్నించండి.'
+            : 'Could not check microphone permission. Please try again or tap a quick question.'
+        );
       }
       return;
     }
@@ -426,7 +548,11 @@ export function useVoiceAssistant({
     if (myGen !== recordGenRef.current || !mountedRef.current) return;
     if (!perm.granted) {
       console.warn('[mic_permission] denied', perm.status);
-      setErrorNote('Microphone permission denied. Enable it in Settings or tap a quick question. [mic_permission]');
+      setErrorNote(
+        language === 'te-IN'
+          ? 'మైక్రోఫోన్ అనుమతి లేదు. సెట్టింగ్‌లలో అనుమతించండి లేదా దిగువ ప్రశ్నను నొక్కండి.'
+          : 'Microphone permission denied. Enable it in Settings or tap a quick question.'
+      );
       return;
     }
 
@@ -447,40 +573,37 @@ export function useVoiceAssistant({
       if (mountedRef.current) {
         recordingActiveRef.current = false;
         setPhase('idle');
-        setErrorNote(`Could not start microphone (${msg}). [record_start]`);
+        setErrorNote(
+          language === 'te-IN'
+            ? 'మైక్రోఫోన్ ప్రారంభించలేకపోయాము. దయచేసి మళ్లీ ప్రయత్నించండి.'
+            : 'Could not start microphone. Please try again or tap a quick question.'
+        );
       }
     }
-  }, [cancelSpeech, phase, recorder, stopAndSubmitRecording]);
+  }, [cancelSpeech, language, phase, recorder, stopAndSubmitRecording]);
 
   const setLanguage = useCallback(
     (next: VoiceLanguage) => {
       if (next === language) return;
       cancelSpeech();
       queryAbortRef.current?.abort();
-      if (recordingActiveRef.current) {
-        stopRecordingTimer();
-        recordGenRef.current += 1;
-        recordingActiveRef.current = false;
-        void recorder.stop().catch(() => {});
-      }
+      cancelActiveRecording();
       setPhase('idle');
       setErrorNote(null);
+      setAnswer(null);
+      setTranscript('');
+      setProviderBadge(null);
       setLanguageState(next);
     },
-    [cancelSpeech, language, recorder, stopRecordingTimer]
+    [cancelActiveRecording, cancelSpeech, language]
   );
 
   const stopAll = useCallback(() => {
-    stopRecordingTimer();
-    recordGenRef.current += 1;
     queryAbortRef.current?.abort();
+    cancelActiveRecording();
     cancelSpeech();
-    if (recordingActiveRef.current) {
-      recordingActiveRef.current = false;
-      void recorder.stop().catch(() => {});
-    }
     setPhase('idle');
-  }, [cancelSpeech, recorder, stopRecordingTimer]);
+  }, [cancelActiveRecording, cancelSpeech]);
 
   return {
     language,

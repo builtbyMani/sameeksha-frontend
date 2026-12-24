@@ -1,4 +1,5 @@
 import seedData from '../data/seed.json';
+import { lookupOverlayEntry } from './fuzzySearch';
 import { scrubLadip } from './scrub';
 
 export const API_LIMITS = {
@@ -553,7 +554,7 @@ export function normalizeEvaluateResponse(raw: unknown): NormalizedEvaluation {
     ddinterAvailable,
     disclaimer:
       asStr(data.disclaimer) ||
-      'Clinician/pharmacist decision support for a synthetic demo case only. Not a substitute for clinical judgment.',
+      'For guidance only. Always confirm medicine changes with your doctor or pharmacist.',
     hasActiveEscalation,
     baselineSummary: data.baseline_summary ? asStr(data.baseline_summary) : null,
   };
@@ -680,7 +681,7 @@ export function normalizeHealth(healthBody: unknown, scanHealthBody: unknown): N
       matcherProvenance: null,
       lexiconLoaded: false,
       lexiconCount: null,
-      disclaimer: 'Live engine unreachable — running Offline Demo Fallback (counts_are_computed=false).',
+      disclaimer: 'Live checker unreachable — using basic built-in checks only.',
     };
   }
 
@@ -703,12 +704,13 @@ export function normalizeHealth(healthBody: unknown, scanHealthBody: unknown): N
   const rawWarmup = typeof s?.warmup_status === 'string' ? s.warmup_status.toLowerCase() : null;
   const rawOcrStatus = typeof s?.status === 'string' ? s.status.toLowerCase() : 'unknown';
   const ocrStatus: NormalizedHealth['ocrStatus'] =
-    rawWarmup === 'disabled'
+    rawOcrStatus === 'unavailable'
+      ? 'unavailable'
+      : rawWarmup === 'disabled'
       ? 'disabled'
       : rawOcrStatus === 'ready' ||
         rawOcrStatus === 'warming' ||
-        rawOcrStatus === 'degraded' ||
-        rawOcrStatus === 'unavailable'
+        rawOcrStatus === 'degraded'
       ? rawOcrStatus
       : 'unknown';
 
@@ -728,7 +730,9 @@ export function normalizeHealth(healthBody: unknown, scanHealthBody: unknown): N
     matcherProvenance: typeof s?.matcher_provenance === 'string' ? s.matcher_provenance : null,
     lexiconLoaded: Boolean(s?.lexicon_loaded),
     lexiconCount: asNum(s?.lexicon_count),
-    disclaimer: asStr(h?.disclaimer ?? s?.disclaimer) || 'Synthetic demo decision support only.',
+    disclaimer:
+      asStr(h?.disclaimer ?? s?.disclaimer) ||
+      'For guidance only. Always confirm medicine changes with your doctor or pharmacist.',
   };
 }
 
@@ -779,8 +783,22 @@ function resolveOffline(names: string[], origin: 'baseline' | 'addition') {
         input: name,
         origin,
         type: 'ayush_herbal',
-        banner: 'UNASSESSED — NOT IN DATABASE (CLINICAL JUDGMENT REQUIRED)',
-        detail: 'AYUSH/herbal input is explicitly unassessed — never cleared as safe.',
+        banner: 'Herbal / AYUSH product — ask your doctor',
+        detail: 'Herbal and AYUSH products are not checked automatically. Ask your doctor or pharmacist.',
+      });
+      continue;
+    }
+
+    const overlayHit = lookupOverlayEntry(name);
+    if (overlayHit && !overlayHit.systemic) {
+      unassessed.push({
+        input: name,
+        origin,
+        type: 'topical_not_systemic',
+        banner: 'Applied on skin — kept separate from tablet checks',
+        detail:
+          overlayHit.note ||
+          'Creams, gels, and sprays are applied on the skin rather than swallowed. Ask your pharmacist if unsure.',
       });
       continue;
     }
@@ -818,8 +836,8 @@ function resolveOffline(names: string[], origin: 'baseline' | 'addition') {
       input: name,
       origin,
       type: 'unknown_drug',
-      banner: 'UNASSESSED — NOT IN DATABASE (CLINICAL JUDGMENT REQUIRED)',
-      detail: 'Not in local demo seed lexicon. Connect live backend or verify clinically.',
+      banner: 'Could not check this medicine offline',
+      detail: 'Not in the built-in offline list. Connect to the server or ask your doctor or pharmacist.',
     });
   }
 
@@ -868,7 +886,7 @@ export function buildOfflineFallbackEvaluation(
       provenance: [
         {
           type: 'MECHANISTIC_CLASS_RULE',
-          detail: 'Offline demo fallback rule; DDInter pairwise severity not assessed offline.',
+          detail: 'Basic built-in rule; full interaction database check requires server connection.',
         },
       ],
     });
@@ -894,7 +912,7 @@ export function buildOfflineFallbackEvaluation(
       provenance: [
         {
           type: 'MECHANISTIC_CLASS_RULE',
-          detail: 'Offline demo fallback rule; DDInter pairwise severity not assessed offline.',
+          detail: 'Basic built-in rule; full interaction database check requires server connection.',
         },
       ],
     });
@@ -916,7 +934,7 @@ export function buildOfflineFallbackEvaluation(
       provenance: [
         {
           type: 'MECHANISTIC_CLASS_RULE',
-          detail: 'Offline demo fallback rule; DDInter pairwise severity not assessed offline.',
+          detail: 'Basic built-in rule; full interaction database check requires server connection.',
         },
       ],
     });
@@ -1059,8 +1077,8 @@ export function buildOfflineFallbackEvaluation(
     input: 'pairwise DDInter severity',
     origin: 'coverage',
     type: 'offline_fallback',
-    banner: 'UNASSESSED — NOT IN DATABASE (CLINICAL JUDGMENT REQUIRED)',
-    detail: 'Live backend unreachable — pairwise DDInter severity was NOT computed offline.',
+    banner: 'Limited offline check',
+    detail: 'Server is unreachable — full interaction database could not be checked offline.',
   });
 
   return normalizeEvaluateResponse({
@@ -1069,7 +1087,7 @@ export function buildOfflineFallbackEvaluation(
     degraded: true,
     evidence_status: 'DEGRADED_DDINTER_UNAVAILABLE',
     degraded_warning:
-      'Live engine unreachable — running Offline Demo Fallback (counts_are_computed=false). Results are illustrative only; retry when connected.',
+      'Live checker is unreachable — showing basic built-in checks only. Retry when connected for a full check.',
     status: grouped.length || labAlerts.length || duplicationAlerts.length ? 'ACTION_REQUIRED' : 'UNASSESSED',
     salts: allSalts.map((s) => ({
       name: s.name,

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -12,12 +12,12 @@ import {
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { AlertTriangle, Plus, X } from 'lucide-react-native';
-import { SANDBOX_QUICK_CHIPS } from '../../src/data/ramesh';
+import { RAMESH_PATIENT, SANDBOX_QUICK_CHIPS } from '../../src/data/ramesh';
 import type { NormalizedEvaluation, ParsedApiError } from '../../src/lib/apiAdapter';
 import { evaluateRegimenApi } from '../../src/lib/apiClient';
-import { formatSaltsSummary, fuzzySearchSeed } from '../../src/lib/fuzzySearch';
+import { formatSaltsSummary, fuzzySearchSeed, lookupOverlayEntry } from '../../src/lib/fuzzySearch';
 import { detectPhi, PHI_BLOCK_MESSAGE } from '../../src/lib/phi';
-import { useAppState } from '../../src/state/AppContext';
+import { useAppState, type TopicalNotice } from '../../src/state/AppContext';
 import { ActionCardList } from '../../src/components/ActionCardList';
 import { colors, fonts, layout, radii, spacing } from '../../src/theme/tokens';
 
@@ -28,6 +28,9 @@ export default function CompareScreen() {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<NormalizedEvaluation | null>(null);
   const [apiError, setApiError] = useState<ParsedApiError | null>(null);
+  const [capNote, setCapNote] = useState<string | null>(null);
+  const [compareTopicals, setCompareTopicals] = useState<TopicalNotice[]>([]);
+  const reqSeqRef = useRef(0);
 
   const phiCheck = useMemo(
     () => detectPhi([...selected, input]),
@@ -39,38 +42,92 @@ export default function CompareScreen() {
     [input, phiCheck.hasPhi]
   );
 
+  const clearResults = () => {
+    reqSeqRef.current += 1;
+    setLoading(false);
+    setResult(null);
+    setApiError(null);
+    setCompareTopicals([]);
+  };
+
   const addDrug = (raw: string) => {
     const clean = raw.trim();
     if (!clean) return;
-    if (selected.length >= 5) return;
+    if (detectPhi(clean).hasPhi) {
+      setCapNote(null);
+      return;
+    }
+    if (selected.length >= 5) {
+      setCapNote('You can compare up to 5 medicines at a time. Remove one to add another.');
+      return;
+    }
     if (selected.some((d) => d.toLowerCase() === clean.toLowerCase())) {
       setInput('');
       return;
     }
     void Haptics.selectionAsync().catch(() => {});
+    setCapNote(null);
+    clearResults();
     setSelected((prev) => [...prev, clean]);
     setInput('');
   };
 
   const removeDrug = (name: string) => {
+    setCapNote(null);
+    clearResults();
     setSelected((prev) => prev.filter((d) => d !== name));
   };
 
   const runCheck = async (drugsToCheck: string[]) => {
     if (drugsToCheck.length < 2) return;
     if (detectPhi(drugsToCheck).hasPhi) return;
+
+    const topicals: TopicalNotice[] = [];
+    const systemic: string[] = [];
+    for (const d of drugsToCheck) {
+      const overlay = lookupOverlayEntry(d);
+      if (overlay && !overlay.systemic) {
+        if (!topicals.some((t) => t.brand.toLowerCase() === overlay.name.toLowerCase())) {
+          topicals.push({
+            brand: overlay.name,
+            sourceLabel: 'Applied on skin',
+            saltsText: overlay.salts.length ? overlay.salts.map((s) => s.note || s.inn).join('; ') : 'Applied on skin',
+            note: overlay.note || 'Applied on skin rather than swallowed.',
+          });
+        }
+      } else {
+        systemic.push(d);
+      }
+    }
+
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setApiError(null);
+    setCompareTopicals(topicals);
     try {
+      const drugsPayload = systemic.length > 0 ? systemic : drugsToCheck;
       const { evaluation, error } = await evaluateRegimenApi(apiBaseUrl, {
-        drugs: drugsToCheck,
-        labs: { egfr, potassium, age: 68 },
+        drugs: drugsPayload,
+        labs: { egfr, potassium, age: RAMESH_PATIENT.defaultLabs.age },
         baselineReviewed: false,
       });
-      setResult(evaluation);
+      if (seq !== reqSeqRef.current) return;
+      // Avoid duplicating topical notices if the evaluation also returned the same topical item.
+      const cleanedEval: NormalizedEvaluation =
+        topicals.length > 0
+          ? {
+              ...evaluation,
+              unassessed: evaluation.unassessed.filter(
+                (u) =>
+                  u.type !== 'topical_not_systemic' &&
+                  !topicals.some((t) => t.brand.toLowerCase() === u.input.toLowerCase())
+              ),
+            }
+          : evaluation;
+      setResult(cleanedEval);
       setApiError(error);
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   };
 
@@ -89,6 +146,9 @@ export default function CompareScreen() {
           <Text style={styles.heading}>Compare medicines</Text>
           <Text style={styles.subtitle}>
             Pick 2 to 5 medicines to check if they can be taken together.
+          </Text>
+          <Text style={styles.labContextNote}>
+            Uses {RAMESH_PATIENT.displayName}&apos;s kidney reading (eGFR {egfr}) from the Medicines tab.
           </Text>
         </View>
 
@@ -155,6 +215,10 @@ export default function CompareScreen() {
             </View>
           ) : null}
 
+          {capNote ? (
+            <Text style={styles.capNote}>{capNote}</Text>
+          ) : null}
+
           {phiCheck.hasPhi ? (
             <View style={styles.phiBox} accessibilityRole="alert">
               <AlertTriangle size={18} strokeWidth={1.85} color={colors.warningInk} />
@@ -189,6 +253,7 @@ export default function CompareScreen() {
                 key={chip.label}
                 onPress={() => {
                   void Haptics.selectionAsync().catch(() => {});
+                  setCapNote(null);
                   setSelected([...chip.drugs]);
                   setInput('');
                   void runCheck([...chip.drugs]);
@@ -215,6 +280,7 @@ export default function CompareScreen() {
             <Text style={styles.sectionLabel}>Results</Text>
             <ActionCardList
               evaluation={result}
+              topicalNotices={compareTopicals}
               showBaselineEmpty={false}
               egfr={egfr}
             />
@@ -254,6 +320,18 @@ const styles = StyleSheet.create({
     fontSize: 16,
     lineHeight: 24,
     color: colors.inkSecondary,
+  },
+  labContextNote: {
+    fontFamily: fonts.medium,
+    fontSize: 13,
+    lineHeight: 19,
+    color: colors.inkMutedOnWhite,
+  },
+  capNote: {
+    fontFamily: fonts.medium,
+    fontSize: 13,
+    lineHeight: 18,
+    color: colors.warningInk,
   },
   panel: {
     backgroundColor: colors.surfaceSubtle,

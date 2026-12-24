@@ -161,9 +161,32 @@ export function ActionCardList({
   const cardsToShow = getDisplayCards(evaluation);
   const hasGroupedLabDrift = evaluation.groupedCards.some((c) => c.syndrome === 'lab_drift');
   const hasMissingLabs = evaluation.missingLabsForCollapse.length > 0;
+  const isOfflineOrDegraded = evaluation.degraded || evaluation.source !== 'backend_engine';
+  const realUnassessed = evaluation.unassessed.filter(
+    (u) => u.type !== 'offline_fallback' && u.type !== 'topical_not_systemic'
+  );
+  const hasUnassessedMedicines = realUnassessed.length > 0;
+  const topicalUnassessed = evaluation.unassessed.filter((u) => u.type === 'topical_not_systemic');
+  const showLimitedBanner = isOfflineOrDegraded;
+  const visibleUnassessed = evaluation.unassessed.filter(
+    (u) => u.type !== 'offline_fallback' && u.type !== 'topical_not_systemic'
+  );
 
   return (
     <View style={styles.list}>
+      {showLimitedBanner ? (
+        <View style={styles.infoWarnCard} accessibilityRole="alert">
+          <AlertTriangle size={20} strokeWidth={1.85} color={colors.warningInk} />
+          <View style={{ flex: 1, gap: 4 }}>
+            <Text style={styles.infoWarnTitle}>Limited offline check</Text>
+            <Text style={styles.infoWarnBody}>
+              We couldn&apos;t reach the full medicine checker right now, so only basic safety
+              checks are shown. Please reconnect or ask your pharmacist to confirm.
+            </Text>
+          </View>
+        </View>
+      ) : null}
+
       {hasMissingLabs ? (
         <View style={styles.infoWarnCard} accessibilityRole="alert">
           <AlertTriangle size={20} strokeWidth={1.85} color={colors.warningInk} />
@@ -203,7 +226,23 @@ export function ActionCardList({
       ))}
 
       {cardsToShow.length === 0 && showBaselineEmpty ? (
-        hasMissingLabs ? null : (
+        hasMissingLabs ? null : hasUnassessedMedicines || isOfflineOrDegraded ? (
+          <View style={styles.limitedEmptyCard}>
+            <View style={styles.safeHeader}>
+              <AlertTriangle size={21} strokeWidth={2} color={colors.warningInk} />
+              <Text style={styles.limitedEmptyTitle}>
+                {hasUnassessedMedicines
+                  ? 'Ask a pharmacist about checked medicines'
+                  : 'Basic offline check complete'}
+              </Text>
+            </View>
+            <Text style={styles.safeBody}>
+              {hasUnassessedMedicines
+                ? 'One or more medicines could not be checked automatically. Please show them to your doctor or pharmacist before taking them.'
+                : `No basic conflicts stood out at kidney reading ${egfr}, but the full database could not be checked offline. Always confirm with your doctor or pharmacist.`}
+            </Text>
+          </View>
+        ) : (
           <View style={styles.safeCard}>
             <View style={styles.safeHeader}>
               <CheckCircle2 size={22} strokeWidth={2} color={colors.safeInk} />
@@ -257,7 +296,22 @@ export function ActionCardList({
         </View>
       ) : null}
 
-      {evaluation.unassessed.map((u, idx) => (
+      {topicalUnassessed.map((t, idx) => (
+        <View key={`topical-u-${t.input}-${idx}`} style={styles.topicalCard}>
+          <View style={styles.topicalHeader}>
+            <View style={styles.topicalTitleRow}>
+              <Droplets size={20} strokeWidth={1.85} color={colors.topicalInk} />
+              <Text style={styles.topicalTitle}>{t.input} — applied on skin</Text>
+            </View>
+          </View>
+          <Text style={styles.topicalBody}>
+            Creams and gels are not swallowed like tablets, so they are kept separate. Ask your
+            pharmacist if you are unsure about using it alongside regular medicines.
+          </Text>
+        </View>
+      ))}
+
+      {visibleUnassessed.map((u, idx) => (
         <View key={`${u.input}-${idx}`} style={styles.unassessedCard}>
           <View style={styles.unassessedHead}>
             <HelpCircle size={20} strokeWidth={1.85} color={colors.unassessedInk} />
@@ -484,6 +538,20 @@ const styles = StyleSheet.create({
     fontFamily: fonts.displaySemibold,
     fontSize: 20,
     color: colors.safeInk,
+    flexShrink: 1,
+  },
+  limitedEmptyCard: {
+    backgroundColor: colors.warningBg,
+    borderWidth: 1,
+    borderColor: colors.warningBorder,
+    borderRadius: radii.card,
+    padding: spacing.xl,
+    gap: spacing.sm,
+  },
+  limitedEmptyTitle: {
+    fontFamily: fonts.displaySemibold,
+    fontSize: 19,
+    color: colors.warningInk,
     flexShrink: 1,
   },
   safeBody: {

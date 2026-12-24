@@ -218,21 +218,38 @@ export async function prepareStripImage(
   width?: number,
   height?: number
 ): Promise<PreparedStripImage> {
-  const actions: ImageManipulator.Action[] = [];
   if (width && height) {
+    const actions: ImageManipulator.Action[] = [];
     const longSide = Math.max(width, height);
     if (longSide > MAX_IMAGE_LONG_SIDE) {
       if (width >= height) actions.push({ resize: { width: MAX_IMAGE_LONG_SIDE } });
       else actions.push({ resize: { height: MAX_IMAGE_LONG_SIDE } });
     }
-  } else {
-    actions.push({ resize: { width: MAX_IMAGE_LONG_SIDE } });
+    const out = await ImageManipulator.manipulateAsync(uri, actions, {
+      compress: 0.7,
+      format: ImageManipulator.SaveFormat.JPEG,
+    });
+    return { uri: out.uri, width: out.width, height: out.height };
   }
-  const out = await ImageManipulator.manipulateAsync(uri, actions, {
+
+  // Dimensions omitted: convert first to read real size without upscaling small photos.
+  const first = await ImageManipulator.manipulateAsync(uri, [], {
     compress: 0.7,
     format: ImageManipulator.SaveFormat.JPEG,
   });
-  return { uri: out.uri, width: out.width, height: out.height };
+  const longSide = Math.max(first.width || 0, first.height || 0);
+  if (longSide > MAX_IMAGE_LONG_SIDE) {
+    const resizeAction: ImageManipulator.Action =
+      first.width >= first.height
+        ? { resize: { width: MAX_IMAGE_LONG_SIDE } }
+        : { resize: { height: MAX_IMAGE_LONG_SIDE } };
+    const out = await ImageManipulator.manipulateAsync(first.uri, [resizeAction], {
+      compress: 0.7,
+      format: ImageManipulator.SaveFormat.JPEG,
+    });
+    return { uri: out.uri, width: out.width, height: out.height };
+  }
+  return { uri: first.uri, width: first.width, height: first.height };
 }
 
 function normalizeScanResponse(raw: unknown): ScanStripResult {
@@ -381,7 +398,7 @@ export async function scanStripApi(
           : res.status === 422
           ? `${err.message} [scan_http 422]`
           : res.status === 503
-          ? `Could not reach scanner service (HTTP 503). [scan_http 503]`
+          ? `${err.message || 'Could not reach scanner service (HTTP 503).'} [scan_http 503]`
           : `${err.message} [scan_http ${res.status}]`;
       return {
         status: err.code,
