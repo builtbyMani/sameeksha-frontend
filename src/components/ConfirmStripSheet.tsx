@@ -58,10 +58,13 @@ export function ConfirmStripSheet({
     setCheckedMentions({});
   }, [result]);
 
-  const systemicMentions = useMemo(
-    () => (result?.mentions || []).filter((m) => m.systemic),
-    [result]
-  );
+  const systemicMentions = useMemo(() => {
+    const raw = (result?.mentions || []).filter((m) => m.systemic);
+    const brands = raw.filter((m) => m.kind === 'brand');
+    // Prefer brand matches over composition salts when brands exist, sorted by match score.
+    const pool = brands.length > 0 ? brands : raw;
+    return [...pool].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+  }, [result]);
   const topicalMentions = useMemo(
     () => (result?.mentions || []).filter((m) => !m.systemic),
     [result]
@@ -79,8 +82,8 @@ export function ConfirmStripSheet({
   const confirmedSystemicCount = systemicMentions.filter(
     (m) => checkedMentions[m.mention_key]
   ).length;
-  const canConfirmMulti =
-    systemicMentions.length > 0 && confirmedSystemicCount === systemicMentions.length;
+  // Allow confirming 1+ real strip(s) instead of blocking on noisy foil words (e.g. "Daily", "Colors").
+  const canConfirmMulti = confirmedSystemicCount >= 1;
 
   const usableCandidates = (result?.candidates || []).filter(
     (c) => c.tier !== 'unassessed'
@@ -178,7 +181,7 @@ export function ConfirmStripSheet({
                     {isTopicalOnly
                       ? 'Confirm this looks like your cream or gel.'
                       : isMultiStrip
-                      ? `Tap every tablet strip you see (${confirmedSystemicCount} of ${systemicMentions.length} selected).`
+                      ? `Select the medicine${systemicMentions.length === 1 ? '' : '(s)'} on your strip (${confirmedSystemicCount} selected). Ignore unrelated words.`
                       : 'Tap the exact name printed on your strip before we check it.'}
                   </Text>
                 </View>
@@ -216,7 +219,12 @@ export function ConfirmStripSheet({
                           </View>
                           <View style={{ flex: 1, gap: 2 }}>
                             <Text style={styles.optionBrand}>{m.brand}</Text>
-                            <Text style={styles.optionSalts}>Tablet / capsule</Text>
+                            <Text style={styles.optionSalts}>
+                              {m.kind === 'salt' ? 'Ingredient' : 'Medicine'}
+                              {m.score != null
+                                ? ` · ${Math.round(m.score <= 1 ? m.score * 100 : m.score)}% match`
+                                : ''}
+                            </Text>
                           </View>
                         </Pressable>
                       );

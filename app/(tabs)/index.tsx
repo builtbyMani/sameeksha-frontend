@@ -159,9 +159,23 @@ export default function HomeScreen() {
     setConfirmOpen(true);
   };
 
-  // Strict confirm re-POST: backend is stateless with no scan ID.
+  // Strict confirm: re-POST when all detected systemic brands are confirmed; if the user
+  // filtered out noisy back-of-strip OCR words (e.g. "Daily", "Colors"), evaluate only their
+  // explicitly selected brand(s) directly so they aren't blocked by garbage text.
   const handleConfirmBrands = async (brands: string[]) => {
     if (!pendingAsset || brands.length === 0) return;
+    const allSystemicBrands = (scanResult?.mentions || []).filter(
+      (m) => m.systemic && m.kind === 'brand'
+    );
+    const userFilteredNoise =
+      allSystemicBrands.length > 1 && brands.length < allSystemicBrands.length;
+
+    if (userFilteredNoise) {
+      brands.forEach((b) => addStrip(b));
+      setConfirmOpen(false);
+      return;
+    }
+
     setConfirming(true);
     try {
       const res = await scanStripApi(apiBaseUrl, {
