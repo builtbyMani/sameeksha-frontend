@@ -101,6 +101,7 @@ export interface NormalizedHealth {
   engineVersion: string | null;
   warmupStatus: string | null;
   ocrStatus: 'ready' | 'warming' | 'degraded' | 'unavailable' | 'disabled' | 'unknown';
+  ocrAvailable: boolean | null;
   matcherProvenance: string | null;
   lexiconLoaded: boolean;
   lexiconCount: number | null;
@@ -675,6 +676,7 @@ export function normalizeHealth(healthBody: unknown, scanHealthBody: unknown): N
       engineVersion: null,
       warmupStatus: null,
       ocrStatus: 'unknown',
+      ocrAvailable: null,
       matcherProvenance: null,
       lexiconLoaded: false,
       lexiconCount: null,
@@ -710,6 +712,9 @@ export function normalizeHealth(healthBody: unknown, scanHealthBody: unknown): N
       ? rawOcrStatus
       : 'unknown';
 
+  const ocrAvailable =
+    typeof s?.ocr_available === 'boolean' ? s.ocr_available : null;
+
   return {
     reachable: true,
     status,
@@ -719,11 +724,21 @@ export function normalizeHealth(healthBody: unknown, scanHealthBody: unknown): N
     engineVersion: typeof h?.engine_version === 'string' ? scrubLadip(h.engine_version) : null,
     warmupStatus: rawWarmup,
     ocrStatus,
+    ocrAvailable,
     matcherProvenance: typeof s?.matcher_provenance === 'string' ? s.matcher_provenance : null,
     lexiconLoaded: Boolean(s?.lexicon_loaded),
     lexiconCount: asNum(s?.lexicon_count),
     disclaimer: asStr(h?.disclaimer ?? s?.disclaimer) || 'Synthetic demo decision support only.',
   };
+}
+
+/**
+ * Scan health is advisory: only block capture when OCR is truly unavailable.
+ * Never block for checking, unknown, warming, degraded, or offline states.
+ */
+export function isScannerBlocked(health: NormalizedHealth | null | undefined): boolean {
+  if (!health) return false;
+  return health.ocrStatus === 'unavailable' || health.ocrAvailable === false;
 }
 
 // ---------------------------------------------------------------------------

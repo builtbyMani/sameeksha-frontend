@@ -79,11 +79,20 @@ export const VOICE_CHIPS: Record<VoiceLanguage, VoiceChip[]> = {
 };
 
 export const VOICE_CACHE_CAP = 24;
-export const VOICE_TTS_RACE_MS = 900;
-export const VOICE_STT_TIMEOUT_MS = 3800;
+export const VOICE_TTS_RACE_MS = 2800;
+export const VOICE_STT_TIMEOUT_MS = 6500;
 export const VOICE_QUERY_TIMEOUT_MS = 8000;
 export const VOICE_MAX_AUDIO_BYTES = 2 * 1024 * 1024;
 export const VOICE_MAX_RECORD_MS = 25_000;
+
+export type VoiceFailureStage =
+  | 'mic_permission'
+  | 'record_start'
+  | 'record_stop'
+  | 'stt_http'
+  | 'query_http'
+  | 'tts_http'
+  | 'playback';
 
 /**
  * Build PHI-free request body for POST /api/v1/demo/voice-query.

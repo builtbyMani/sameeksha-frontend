@@ -13,7 +13,7 @@ import {
   type VoiceQueryResponse,
 } from './voiceLogic';
 
-const TTS_TIMEOUT_MS = 2800;
+const TTS_TIMEOUT_MS = 5000;
 const HEALTH_TIMEOUT_MS = 3500;
 
 async function fetchWithTimeout(
@@ -45,10 +45,14 @@ export async function fetchVoiceHealth(baseUrl: string): Promise<VoiceHealth> {
       { method: 'GET' },
       HEALTH_TIMEOUT_MS
     );
-    if (!res.ok) return normalizeVoiceHealth(null);
+    if (!res.ok) {
+      console.warn('[voice-health]', res.status);
+      return normalizeVoiceHealth(null);
+    }
     const data = await res.json();
     return normalizeVoiceHealth(data);
-  } catch {
+  } catch (err) {
+    console.warn('[voice-health] network', err instanceof Error ? err.message : String(err));
     return normalizeVoiceHealth(null);
   }
 }
@@ -66,6 +70,11 @@ export async function prewarmVoice(baseUrl: string): Promise<void> {
   }
 }
 
+export interface QueryResult {
+  data: VoiceQueryResponse | null;
+  errorDetail: string | null;
+}
+
 export async function queryVoiceApi(
   baseUrl: string,
   params: {
@@ -76,7 +85,7 @@ export async function queryVoiceApi(
     labs: VoiceLabs;
     signal?: AbortSignal;
   }
-): Promise<VoiceQueryResponse | null> {
+): Promise<QueryResult> {
   const root = normalizeBaseUrl(baseUrl);
   const payload = buildVoiceQueryPayload(params);
   try {
@@ -90,18 +99,35 @@ export async function queryVoiceApi(
       VOICE_QUERY_TIMEOUT_MS,
       params.signal
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errBody = (await res.json()) as { detail?: string; error?: string };
+        detail = errBody.detail || errBody.error || detail;
+      } catch {
+        // non-JSON error body
+      }
+      console.warn('[query_http]', res.status, detail);
+      return { data: null, errorDetail: `[query_http ${res.status}] ${detail}` };
+    }
     const body = await res.json();
-    return normalizeVoiceQueryResponse(body, params.language);
-  } catch {
-    return null;
+    return { data: normalizeVoiceQueryResponse(body, params.language), errorDetail: null };
+  } catch (err) {
+    if (params.signal?.aborted) return { data: null, errorDetail: null };
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    console.warn('[query_http]', isAbort ? 'timeout' : 'network', err instanceof Error ? err.message : String(err));
+    return {
+      data: null,
+      errorDetail: isAbort ? '[query_http timeout]' : '[query_http network]',
+    };
   }
 }
 
 export interface SttResult {
   transcript: string | null;
   provider: string | null;
-  unavailableReason: 'no_provider' | 'too_large' | 'network' | 'timeout' | null;
+  status: number | null;
+  errorDetail: string | null;
 }
 
 export async function transcribeVoiceApi(
@@ -116,6 +142,7 @@ export async function transcribeVoiceApi(
 ): Promise<SttResult> {
   const root = normalizeBaseUrl(baseUrl);
   const form = new FormData();
+  // Do NOT set Content-Type manually — React Native must add multipart boundary.
   form.append('file', {
     uri: params.audioUri,
     name: params.fileName,
@@ -130,34 +157,56 @@ export async function transcribeVoiceApi(
       VOICE_STT_TIMEOUT_MS,
       params.signal
     );
-    if (res.status === 413) {
-      return { transcript: null, provider: null, unavailableReason: 'too_large' };
-    }
-    if (res.status === 503 || !res.ok) {
-      return { transcript: null, provider: null, unavailableReason: 'no_provider' };
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errBody = (await res.json()) as { reason?: string; error?: string; detail?: string };
+        detail = errBody.detail || errBody.reason || errBody.error || detail;
+      } catch {
+        // non-JSON body
+      }
+      console.warn('[stt_http]', res.status, detail);
+      return {
+        transcript: null,
+        provider: null,
+        status: res.status,
+        errorDetail: `[stt_http ${res.status}] ${detail}`,
+      };
     }
     const body = (await res.json()) as { transcript?: string; provider?: string };
     const text = typeof body.transcript === 'string' ? body.transcript.trim() : '';
     const provider = res.headers.get('X-Voice-Provider') || body.provider || null;
     if (!text) {
-      return { transcript: null, provider, unavailableReason: 'no_provider' };
+      return {
+        transcript: null,
+        provider,
+        status: res.status,
+        errorDetail: '[stt_http empty] No speech text returned',
+      };
     }
-    return { transcript: text, provider, unavailableReason: null };
+    return { transcript: text, provider, status: res.status, errorDetail: null };
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError';
+    console.warn('[stt_http]', isAbort ? 'timeout' : 'network', err instanceof Error ? err.message : String(err));
     return {
       transcript: null,
       provider: null,
-      unavailableReason: isAbort ? 'timeout' : 'network',
+      status: null,
+      errorDetail: isAbort ? '[stt_http timeout]' : '[stt_http network]',
     };
   }
 }
 
 export interface TtsResult {
-  uri: string;
+  uri: string | null;
   provider: string | null;
+  errorDetail: string | null;
 }
 
+/**
+ * POST /api/v1/demo/voice-tts — returns binary MP3 (audio/mpeg), NEVER JSON.
+ * Writes bytes directly to Expo cache directory for playback via expo-audio.
+ */
 export async function synthesizeVoiceApi(
   baseUrl: string,
   params: {
@@ -165,9 +214,9 @@ export async function synthesizeVoiceApi(
     language: VoiceLanguage;
     signal?: AbortSignal;
   }
-): Promise<TtsResult | null> {
-  const trimmed = params.text.trim();
-  if (!trimmed || trimmed.length > 600) return null;
+): Promise<TtsResult> {
+  const trimmed = params.text.trim().slice(0, 600);
+  if (!trimmed) return { uri: null, provider: null, errorDetail: '[tts_http] Empty text' };
   const root = normalizeBaseUrl(baseUrl);
 
   try {
@@ -181,17 +230,44 @@ export async function synthesizeVoiceApi(
       TTS_TIMEOUT_MS,
       params.signal
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errBody = (await res.json()) as { reason?: string; error?: string; detail?: string };
+        detail = errBody.detail || errBody.reason || errBody.error || detail;
+      } catch {
+        // non-JSON body
+      }
+      console.warn('[tts_http]', res.status, detail);
+      return {
+        uri: null,
+        provider: null,
+        errorDetail: `[tts_http ${res.status}] ${detail}`,
+      };
+    }
+
     const provider = res.headers.get('X-Voice-Provider');
-    const contentType = res.headers.get('Content-Type') || 'audio/wav';
-    const ext = contentType.includes('mpeg') || contentType.includes('mp3') ? 'mp3' : 'wav';
+    const contentType = res.headers.get('Content-Type') || 'audio/mpeg';
+    const ext = contentType.includes('wav') ? 'wav' : 'mp3';
     const buf = await res.arrayBuffer();
-    if (!buf.byteLength) return null;
+    if (!buf.byteLength) {
+      console.warn('[tts_http] empty audio stream');
+      return { uri: null, provider, errorDetail: '[tts_http] Empty audio response' };
+    }
 
     const target = new File(Paths.cache, `sanjeevani-tts-${Date.now()}.${ext}`);
     target.write(new Uint8Array(buf));
-    return { uri: target.uri, provider };
-  } catch {
-    return null;
+    return { uri: target.uri, provider, errorDetail: null };
+  } catch (err) {
+    if (params.signal?.aborted) {
+      return { uri: null, provider: null, errorDetail: null };
+    }
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    console.warn('[tts_http]', isAbort ? 'timeout' : 'network', err instanceof Error ? err.message : String(err));
+    return {
+      uri: null,
+      provider: null,
+      errorDetail: isAbort ? '[tts_http timeout]' : `[tts_http] ${err instanceof Error ? err.message : 'network error'}`,
+    };
   }
 }

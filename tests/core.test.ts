@@ -7,6 +7,7 @@ import {
   getActiveEscalationCount,
   getCareLinkAlertState,
   getDisplayCards,
+  isScannerBlocked,
   normalizeCardProvenance,
   normalizeEvaluateResponse,
   normalizeHealth,
@@ -400,6 +401,19 @@ describe('parseApiError & normalizeHealth', () => {
     assert.equal(h.ddinterLoaded, false);
     assert.equal(h.warmupStatus, 'disabled');
     assert.equal(h.ocrStatus, 'disabled');
+    // Advisory gate: degraded/warming/offline/unknown never block capture.
+    assert.equal(isScannerBlocked(h), false);
+    const ready = normalizeHealth(
+      { status: 'healthy', components: { ddinter: { loaded: true } } },
+      { status: 'ready', ocr_available: true, warmed: true, lexicon_loaded: true, lexicon_count: 253973 }
+    );
+    assert.equal(ready.ocrStatus, 'ready');
+    assert.equal(ready.ocrAvailable, true);
+    assert.equal(isScannerBlocked(ready), false);
+    const blockedStatus = normalizeHealth(null, { status: 'unavailable', ocr_available: true });
+    assert.equal(isScannerBlocked(blockedStatus), true);
+    const blockedOcr = normalizeHealth(null, { status: 'ready', ocr_available: false });
+    assert.equal(isScannerBlocked(blockedOcr), true);
   });
 });
 

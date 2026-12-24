@@ -138,7 +138,8 @@ export function ConfirmStripSheet({
                 <View style={{ flex: 1, gap: 4 }}>
                   <Text style={styles.errorTitle}>Could not read the photo</Text>
                   <Text style={styles.errorText}>
-                    Please retake the photo in bright light, or type the medicine name instead.
+                    {result.detail ||
+                      'Please retake the photo in bright light, or type the medicine name instead.'}
                   </Text>
                 </View>
               </View>

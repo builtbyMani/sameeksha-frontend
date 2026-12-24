@@ -57,6 +57,7 @@ const INITIAL_HEALTH: NormalizedHealth = {
   engineVersion: null,
   warmupStatus: null,
   ocrStatus: 'unknown',
+  ocrAvailable: null,
   matcherProvenance: null,
   lexiconLoaded: false,
   lexiconCount: null,

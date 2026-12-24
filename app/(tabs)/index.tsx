@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   Alert,
   KeyboardAvoidingView,
@@ -10,6 +10,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useFocusEffect } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import { Camera, RotateCcw, Search, X } from 'lucide-react-native';
 import {
@@ -21,7 +22,7 @@ import { formatSaltsSummary, fuzzySearchSeed } from '../../src/lib/fuzzySearch';
 import { scanStripApi, type ScanStripResult } from '../../src/lib/apiClient';
 import { useAppState } from '../../src/state/AppContext';
 import { ActionCardList } from '../../src/components/ActionCardList';
-import { CameraScanModal } from '../../src/components/CameraScanModal';
+import { CameraScanModal, type SelectedScanAsset } from '../../src/components/CameraScanModal';
 import { ConfirmStripSheet } from '../../src/components/ConfirmStripSheet';
 import { VoiceAssistantBar } from '../../src/components/VoiceAssistantBar';
 import { colors, fonts, layout, radii, spacing } from '../../src/theme/tokens';
@@ -29,6 +30,7 @@ import { colors, fonts, layout, radii, spacing } from '../../src/theme/tokens';
 export default function HomeScreen() {
   const {
     apiBaseUrl,
+    refreshHealth,
     addedStrips,
     topicalNotices,
     egfr,
@@ -47,9 +49,16 @@ export default function HomeScreen() {
   const [query, setQuery] = useState('');
   const [cameraOpen, setCameraOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [pendingImageUri, setPendingImageUri] = useState<string | null>(null);
+  const [pendingAsset, setPendingAsset] = useState<SelectedScanAsset | null>(null);
   const [scanResult, setScanResult] = useState<ScanStripResult | null>(null);
   const [confirming, setConfirming] = useState(false);
+
+  // Recheck live health on every screen focus (never cache stale false values).
+  useFocusEffect(
+    useCallback(() => {
+      void refreshHealth();
+    }, [refreshHealth])
+  );
 
   const searchResults = useMemo(
     () => (query.trim().length >= 2 ? fuzzySearchSeed(query, 6) : []),
@@ -102,9 +111,9 @@ export default function HomeScreen() {
     );
   };
 
-  const handleScanComplete = (imageUri: string, res: ScanStripResult) => {
+  const handleScanComplete = (asset: SelectedScanAsset, res: ScanStripResult) => {
     setCameraOpen(false);
-    setPendingImageUri(imageUri);
+    setPendingAsset(asset);
     setScanResult(res);
     if (res.status === 'EVALUATED' && res.matchedAll.length > 0) {
       res.matchedAll.forEach((m) => addStrip(m.brand));
@@ -145,11 +154,13 @@ export default function HomeScreen() {
 
   // Strict confirm re-POST: backend is stateless with no scan ID.
   const handleConfirmBrands = async (brands: string[]) => {
-    if (!pendingImageUri || brands.length === 0) return;
+    if (!pendingAsset || brands.length === 0) return;
     setConfirming(true);
     try {
       const res = await scanStripApi(apiBaseUrl, {
-        imageUri: pendingImageUri,
+        imageUri: pendingAsset.uri,
+        fileName: pendingAsset.fileName,
+        mimeType: pendingAsset.mimeType,
         baseline: RAMESH_BASELINE_BRANDS,
         labs: { egfr, potassium, age: RAMESH_PATIENT.defaultLabs.age },
         confirmBrands: brands,

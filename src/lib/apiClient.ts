@@ -14,7 +14,7 @@ import {
 } from './apiAdapter';
 import { scrubLadip } from './scrub';
 
-export const OCR_TIMEOUT_MS = 20_000;
+export const OCR_TIMEOUT_MS = 30_000;
 export const HEALTH_TIMEOUT_MS = 4_000;
 export const EVAL_TIMEOUT_MS = 8_000;
 export const MAX_IMAGE_LONG_SIDE = 1600;
@@ -229,7 +229,7 @@ export async function prepareStripImage(
     actions.push({ resize: { width: MAX_IMAGE_LONG_SIDE } });
   }
   const out = await ImageManipulator.manipulateAsync(uri, actions, {
-    compress: 0.85,
+    compress: 0.7,
     format: ImageManipulator.SaveFormat.JPEG,
   });
   return { uri: out.uri, width: out.width, height: out.height };
@@ -336,12 +336,14 @@ function normalizeScanResponse(raw: unknown): ScanStripResult {
 }
 
 /**
- * POST /api/v1/demo/scan-strip with 20s timeout and strict confirm re-POST support.
+ * POST /api/v1/demo/scan-strip with 30s timeout and strict confirm re-POST support.
  */
 export async function scanStripApi(
   baseUrl: string,
   params: {
     imageUri: string;
+    fileName?: string;
+    mimeType?: string;
     baseline: string[];
     labs: ApiLabs;
     confirmBrands?: string[];
@@ -352,13 +354,14 @@ export async function scanStripApi(
   const form = new FormData();
   form.append('file', {
     uri: params.imageUri,
-    name: 'strip.jpg',
-    type: 'image/jpeg',
+    name: params.fileName || `strip-${Date.now()}.jpg`,
+    type: params.mimeType || 'image/jpeg',
   } as unknown as Blob);
   form.append('baseline', JSON.stringify(params.baseline));
   form.append('labs', JSON.stringify(buildSafeLabs(params.labs)));
   if (params.confirmBrands && params.confirmBrands.length > 0) {
-    form.append('confirm_brand', JSON.stringify(params.confirmBrands));
+    // Backend accepts single brand or comma-separated multiple systemic brands.
+    form.append('confirm_brand', params.confirmBrands.join(','));
   }
 
   try {
@@ -371,11 +374,20 @@ export async function scanStripApi(
     const body = await safeJson(res);
     if (!res.ok) {
       const err = parseApiError(res.status, body);
+      console.warn('[scan_http]', res.status, err.code, err.message);
+      const userMessage =
+        res.status === 413
+          ? 'Photo is too large (max 8 MB). Please retake or pick a smaller photo. [scan_http 413]'
+          : res.status === 422
+          ? `${err.message} [scan_http 422]`
+          : res.status === 503
+          ? `Could not reach scanner service (HTTP 503). [scan_http 503]`
+          : `${err.message} [scan_http ${res.status}]`;
       return {
         status: err.code,
         requiresConfirmation: false,
         banner: null,
-        detail: err.message,
+        detail: userMessage,
         candidates: [],
         mentions: [],
         topicalNotAssessed: [],
@@ -385,7 +397,7 @@ export async function scanStripApi(
         matcherProvenance: null,
         degraded: true,
         countsAreComputed: false,
-        error: err,
+        error: { ...err, message: userMessage },
         timedOut: false,
         aborted: false,
       };
@@ -394,15 +406,21 @@ export async function scanStripApi(
   } catch (err) {
     const abortedByUser = Boolean(params.signal?.aborted);
     const isAbort = err instanceof Error && err.name === 'AbortError';
+    console.warn(
+      '[scan_http]',
+      abortedByUser ? 'cancelled' : isAbort ? 'timeout_30s' : 'network_error',
+      err instanceof Error ? err.message : String(err)
+    );
+    const detail = abortedByUser
+      ? 'Scan cancelled.'
+      : isAbort
+      ? 'Scan timed out after 30 seconds. Try a clearer photo in bright light. [scan_http timeout]'
+      : 'Could not reach scanner (network error). Check your Wi-Fi and server address. [scan_http network]';
     return {
       status: abortedByUser ? 'CANCELLED' : isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
       requiresConfirmation: false,
       banner: null,
-      detail: abortedByUser
-        ? 'Scan cancelled.'
-        : isAbort
-        ? 'Scan took too long (over 20 seconds). Retake in even light with the strip tilted to avoid foil glare, or pick a quick chip below.'
-        : 'Live OCR backend unreachable. Pick a quick chip or search manually below.',
+      detail,
       candidates: [],
       mentions: [],
       topicalNotAssessed: [],
@@ -415,11 +433,7 @@ export async function scanStripApi(
       error: {
         status: 0,
         code: abortedByUser ? 'CANCELLED' : isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
-        message: abortedByUser
-          ? 'Scan cancelled.'
-          : isAbort
-          ? 'Scan timed out after 20 seconds.'
-          : 'Live OCR backend unreachable.',
+        message: detail,
       },
       timedOut: isAbort && !abortedByUser,
       aborted: abortedByUser,

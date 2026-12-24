@@ -7,17 +7,23 @@ import {
   Text,
   View,
 } from 'react-native';
-import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Camera, Image as ImageIcon, X } from 'lucide-react-native';
+import { AlertTriangle, Camera, Image as ImageIcon, X } from 'lucide-react-native';
 import {
+  fetchBackendHealth,
   prepareStripImage,
   scanStripApi,
   type ScanStripResult,
 } from '../lib/apiClient';
-import type { ApiLabs } from '../lib/apiAdapter';
+import { isScannerBlocked, type ApiLabs } from '../lib/apiAdapter';
 import { colors, fonts, layout, radii, spacing } from '../theme/tokens';
+
+export interface SelectedScanAsset {
+  uri: string;
+  fileName: string;
+  mimeType: string;
+}
 
 interface Props {
   visible: boolean;
@@ -25,7 +31,7 @@ interface Props {
   baseline: string[];
   labs: ApiLabs;
   onClose: () => void;
-  onScanComplete: (imageUri: string, result: ScanStripResult) => void;
+  onScanComplete: (asset: SelectedScanAsset, result: ScanStripResult) => void;
 }
 
 export function CameraScanModal({
@@ -37,176 +43,214 @@ export function CameraScanModal({
   onScanComplete,
 }: Props) {
   const insets = useSafeAreaInsets();
-  const [permission, requestPermission] = useCameraPermissions();
-  const cameraRef = useRef<CameraView | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const [scanning, setScanning] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
-  const runUpload = async (rawUri: string, width?: number, height?: number) => {
+  const pickAndScan = async (source: 'camera' | 'library') => {
+    if (scanning) return;
+    setStatusNote(null);
+
+    // Recheck live scan-health before capture; advisory only (block ONLY if unavailable/ocr_available===false).
+    try {
+      const latestHealth = await fetchBackendHealth(apiBaseUrl);
+      if (isScannerBlocked(latestHealth)) {
+        console.warn('[scan_status] blocked by scan-health', latestHealth.ocrStatus, latestHealth.ocrAvailable);
+        setStatusNote('Scanner is unavailable on the server right now. Please type the medicine name. [scan_status]');
+        return;
+      }
+    } catch {
+      // Never block capture on a failed advisory health check.
+    }
+
+    let perm;
+    try {
+      perm =
+        source === 'camera'
+          ? await ImagePicker.requestCameraPermissionsAsync()
+          : await ImagePicker.requestMediaLibraryPermissionsAsync();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('[camera_permission]', msg);
+      setStatusNote(`Permission check failed (${msg}). [camera_permission]`);
+      return;
+    }
+
+    if (perm.status !== 'granted') {
+      console.warn('[camera_permission] denied', source, perm.status);
+      setStatusNote(
+        source === 'camera'
+          ? 'Camera permission denied. Enable it in device Settings or pick from Photos. [camera_permission]'
+          : 'Photos permission denied. Enable it in device Settings or use Camera. [camera_permission]'
+      );
+      return;
+    }
+
+    let result;
+    try {
+      const options: ImagePicker.ImagePickerOptions = {
+        mediaTypes: ['images'],
+        allowsEditing: false,
+        quality: 0.7,
+        exif: false,
+      };
+      result =
+        source === 'camera'
+          ? await ImagePicker.launchCameraAsync(options)
+          : await ImagePicker.launchImageLibraryAsync(options);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('[picker_result]', msg);
+      setStatusNote(`Could not open ${source} (${msg}). [picker_result]`);
+      return;
+    }
+
+    if (result.canceled) return;
+    const rawAsset = result.assets?.[0];
+    if (!rawAsset?.uri) {
+      console.warn('[picker_result] missing uri');
+      setStatusNote('No image was returned. Please try again. [picker_result]');
+      return;
+    }
+
     setScanning(true);
-    setStatusNote('Reading the medicine strip…');
+    setStatusNote('Uploading and reading the medicine strip (up to 30s)…');
     const controller = new AbortController();
     abortRef.current = controller;
+
     try {
-      const prepared = await prepareStripImage(rawUri, width, height);
+      let uploadUri = rawAsset.uri;
+      let fileName = rawAsset.fileName || `strip-${Date.now()}.jpg`;
+      let mimeType = rawAsset.mimeType || 'image/jpeg';
+
+      // Always convert HEIC or oversized photos to JPEG (backend rejects HEIC).
+      const isHeic = /heic|heif/i.test(mimeType) || /\.heic$|\.heif$/i.test(fileName);
+      const tooLarge = Math.max(rawAsset.width || 0, rawAsset.height || 0) > 1600;
+      if (isHeic || tooLarge || !mimeType.startsWith('image/')) {
+        const prepared = await prepareStripImage(rawAsset.uri, rawAsset.width, rawAsset.height);
+        uploadUri = prepared.uri;
+        fileName = `strip-${Date.now()}.jpg`;
+        mimeType = 'image/jpeg';
+      }
+
       if (controller.signal.aborted) {
         setStatusNote(null);
         return;
       }
+
+      const asset: SelectedScanAsset = { uri: uploadUri, fileName, mimeType };
       const res = await scanStripApi(apiBaseUrl, {
-        imageUri: prepared.uri,
+        imageUri: asset.uri,
+        fileName: asset.fileName,
+        mimeType: asset.mimeType,
         baseline,
         labs,
         signal: controller.signal,
       });
+
       if (res.aborted) {
         setStatusNote(null);
         return;
       }
       if (res.timedOut || res.error?.code === 'NETWORK_ERROR') {
-        setStatusNote(
-          res.timedOut
-            ? 'This photo took too long to read. Please try again in good light, or type the medicine name.'
-            : 'Could not reach the scanner right now. Please type the medicine name on the Home screen.'
-        );
+        setStatusNote(res.detail || 'Could not reach scanner. [scan_http]');
         return;
       }
-      onScanComplete(prepared.uri, res);
-    } catch {
-      setStatusNote('Could not read that photo. Please try again or pick from your photos.');
+      onScanComplete(asset, res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('[scan_http]', msg);
+      setStatusNote(`Could not prepare or upload photo (${msg}). [scan_http]`);
     } finally {
       abortRef.current = null;
       setScanning(false);
     }
   };
 
-  const handleCapture = async () => {
-    if (!cameraRef.current || scanning) return;
-    try {
-      const photo = await cameraRef.current.takePictureAsync({ quality: 0.85 });
-      if (photo?.uri) {
-        await runUpload(photo.uri, photo.width, photo.height);
-      }
-    } catch {
-      setStatusNote('Could not take photo. Try choosing from your photos below.');
-    }
-  };
-
-  const handlePickLibrary = async () => {
-    if (scanning) return;
-    try {
-      const picked = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'],
-        quality: 0.85,
-      });
-      const asset = picked.canceled ? null : picked.assets[0];
-      if (asset?.uri) {
-        await runUpload(asset.uri, asset.width, asset.height);
-      }
-    } catch {
-      setStatusNote('Could not open photos. Please try again.');
-    }
-  };
-
-  const handleCancelScan = () => {
+  const handleClose = () => {
     abortRef.current?.abort();
     abortRef.current = null;
     setScanning(false);
     setStatusNote(null);
+    onClose();
   };
 
-  const hasPermission = Boolean(permission?.granted);
-
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <View style={styles.root}>
-        <View style={[styles.topBar, { paddingTop: Math.max(insets.top, spacing.md) }]}>
-          <Text style={styles.topTitle}>Scan medicine strip</Text>
-          <Pressable
-            onPress={() => {
-              abortRef.current?.abort();
-              onClose();
-            }}
-            style={styles.closeBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Close scanner"
-          >
-            <X size={24} strokeWidth={1.75} color={colors.surface} />
-          </Pressable>
-        </View>
+    <Modal
+      visible={visible}
+      transparent
+      animationType="slide"
+      onRequestClose={handleClose}
+    >
+      <View style={styles.backdrop}>
+        <View
+          style={[
+            styles.sheet,
+            { paddingBottom: Math.max(insets.bottom, spacing.xl) },
+          ]}
+        >
+          <View style={styles.handle} />
+          <View style={styles.header}>
+            <Text style={styles.title}>Scan a medicine strip</Text>
+            <Pressable
+              onPress={handleClose}
+              style={styles.closeBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Close scanner"
+            >
+              <X size={22} strokeWidth={1.85} color={colors.inkSecondary} />
+            </Pressable>
+          </View>
 
-        <View style={styles.previewWrap}>
-          {hasPermission ? (
-            <CameraView ref={cameraRef} style={StyleSheet.absoluteFill} facing="back" />
-          ) : (
-            <View style={styles.permissionCard}>
-              <Camera size={32} strokeWidth={1.75} color={colors.surface} />
-              <Text style={styles.permissionTitle}>Camera permission needed</Text>
-              <Text style={styles.permissionBody}>
-                Allow camera access to scan a medicine strip, or pick a photo from your phone.
-              </Text>
+          <Text style={styles.subtitle}>
+            Take a clear photo of the strip name in good light. Tilt slightly to reduce shiny glare.
+          </Text>
+
+          {scanning ? (
+            <View style={styles.loadingCard}>
+              <ActivityIndicator size="large" color={colors.ink} />
+              <Text style={styles.loadingText}>{statusNote}</Text>
               <Pressable
                 onPress={() => {
-                  void requestPermission();
+                  abortRef.current?.abort();
                 }}
-                style={styles.grantBtn}
+                style={styles.cancelPill}
               >
-                <Text style={styles.grantBtnText}>Allow camera</Text>
+                <Text style={styles.cancelText}>Cancel</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View style={styles.actions}>
+              <Pressable
+                onPress={() => void pickAndScan('camera')}
+                accessibilityRole="button"
+                style={styles.cameraBtn}
+              >
+                <Camera size={22} strokeWidth={1.9} color={colors.surface} />
+                <Text style={styles.cameraBtnText}>Open camera</Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => void pickAndScan('library')}
+                accessibilityRole="button"
+                style={styles.libraryBtn}
+              >
+                <ImageIcon size={21} strokeWidth={1.85} color={colors.ink} />
+                <Text style={styles.libraryBtnText}>Choose from photos</Text>
               </Pressable>
             </View>
           )}
 
-          {hasPermission ? (
-            <View style={styles.overlay} pointerEvents="none">
-              <View style={styles.frame} />
-              <View style={styles.tipChip}>
-                <Text style={styles.tipText}>Tilt slightly to avoid shiny glare</Text>
-              </View>
+          {!scanning && statusNote ? (
+            <View style={styles.errorBox} accessibilityRole="alert">
+              <AlertTriangle size={18} strokeWidth={1.9} color={colors.warningInk} />
+              <Text style={styles.errorText}>{statusNote}</Text>
             </View>
           ) : null}
 
-          {scanning ? (
-            <View style={styles.scanningOverlay}>
-              <ActivityIndicator size="large" color={colors.surface} />
-              <Text style={styles.scanningText}>Reading the medicine strip…</Text>
-              <Pressable onPress={handleCancelScan} style={styles.cancelBtn}>
-                <Text style={styles.cancelBtnText}>Cancel</Text>
-              </Pressable>
-            </View>
-          ) : null}
-        </View>
-
-        <View style={[styles.bottomControls, { paddingBottom: Math.max(insets.bottom, spacing.lg) }]}>
           <Text style={styles.caption}>
-            Photos are checked once and never saved.
+            Supports JPEG, PNG, WebP (up to 8 MB). Photos are checked once and not saved.
           </Text>
-          {statusNote ? <Text style={styles.statusNote}>{statusNote}</Text> : null}
-
-          <View style={styles.btnRow}>
-            <Pressable
-              onPress={handlePickLibrary}
-              disabled={scanning}
-              style={styles.libBtn}
-              accessibilityRole="button"
-            >
-              <ImageIcon size={20} strokeWidth={1.75} color={colors.ink} />
-              <Text style={styles.libBtnText}>Photos</Text>
-            </Pressable>
-
-            <Pressable
-              onPress={handleCapture}
-              disabled={!hasPermission || scanning}
-              style={[
-                styles.captureBtn,
-                (!hasPermission || scanning) && styles.disabledBtn,
-              ]}
-              accessibilityRole="button"
-            >
-              <Camera size={20} strokeWidth={1.75} color={colors.surface} />
-              <Text style={styles.captureBtnText}>Take photo</Text>
-            </Pressable>
-          </View>
         </View>
       </View>
     </Modal>
@@ -214,179 +258,135 @@ export function CameraScanModal({
 }
 
 const styles = StyleSheet.create({
-  root: {
+  backdrop: {
     flex: 1,
-    backgroundColor: colors.ink,
+    backgroundColor: colors.scrim,
+    justifyContent: 'flex-end',
   },
-  topBar: {
-    paddingHorizontal: spacing.lg,
-    paddingBottom: spacing.md,
+  sheet: {
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    paddingHorizontal: spacing.xl,
+    paddingTop: spacing.sm,
+    gap: spacing.lg,
+  },
+  handle: {
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.borderStrong,
+    alignSelf: 'center',
+  },
+  header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: colors.ink,
   },
-  topTitle: {
+  title: {
     fontFamily: fonts.displaySemibold,
-    fontSize: 20,
-    color: colors.surface,
-  },
-  closeBtn: {
-    minWidth: layout.minTouch,
-    minHeight: layout.minTouch,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  previewWrap: {
-    flex: 1,
-    position: 'relative',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  overlay: {
-    ...StyleSheet.absoluteFill,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.lg,
-  },
-  frame: {
-    width: '86%',
-    height: 190,
-    borderWidth: 2,
-    borderColor: 'rgba(255,255,255,0.88)',
-    borderRadius: 20,
-  },
-  tipChip: {
-    backgroundColor: 'rgba(17, 24, 39, 0.8)',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
-    borderRadius: radii.pill,
-  },
-  tipText: {
-    fontFamily: fonts.medium,
-    fontSize: 14,
-    color: colors.surface,
-  },
-  permissionCard: {
-    margin: spacing.xl,
-    padding: spacing.xl,
-    borderRadius: radii.card,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.2)',
-    alignItems: 'center',
-    gap: spacing.md,
-  },
-  permissionTitle: {
-    fontFamily: fonts.displaySemibold,
-    fontSize: 20,
-    color: colors.surface,
-  },
-  permissionBody: {
-    fontFamily: fonts.regular,
-    fontSize: 15,
-    lineHeight: 22,
-    color: '#CBD5E1',
-    textAlign: 'center',
-  },
-  grantBtn: {
-    minHeight: layout.minTouch,
-    backgroundColor: colors.surface,
-    borderRadius: radii.pill,
-    paddingHorizontal: spacing.xl,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  grantBtnText: {
-    fontFamily: fonts.semibold,
-    fontSize: 15,
+    fontSize: 22,
     color: colors.ink,
   },
-  scanningOverlay: {
-    ...StyleSheet.absoluteFill,
-    backgroundColor: colors.cameraScrim,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.md,
-    padding: spacing.xl,
-  },
-  scanningText: {
-    fontFamily: fonts.medium,
-    fontSize: 16,
-    color: colors.surface,
-    textAlign: 'center',
-  },
-  cancelBtn: {
-    minHeight: layout.minTouch,
-    paddingHorizontal: spacing.xl,
+  closeBtn: {
+    minWidth: 44,
+    minHeight: 44,
     borderRadius: radii.pill,
-    borderWidth: 1,
-    borderColor: colors.surface,
+    backgroundColor: colors.surfaceSubtle,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  cancelBtnText: {
+  subtitle: {
+    fontFamily: fonts.regular,
+    fontSize: 16,
+    lineHeight: 23,
+    color: colors.inkSecondary,
+  },
+  actions: {
+    gap: spacing.md,
+  },
+  cameraBtn: {
+    minHeight: layout.careLinkCtaHeight,
+    backgroundColor: colors.cta,
+    borderRadius: radii.pill,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.sm,
+  },
+  cameraBtnText: {
     fontFamily: fonts.semibold,
-    fontSize: 15,
+    fontSize: 17,
     color: colors.surface,
   },
-  bottomControls: {
-    backgroundColor: colors.surface,
-    padding: spacing.lg,
-    gap: spacing.sm,
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-  },
-  caption: {
-    fontFamily: fonts.regular,
-    fontSize: 14,
-    color: colors.inkSecondary,
-    textAlign: 'center',
-  },
-  statusNote: {
-    fontFamily: fonts.medium,
-    fontSize: 14,
-    lineHeight: 20,
-    color: colors.warningInk,
-    textAlign: 'center',
-  },
-  btnRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-    marginTop: spacing.xs,
-  },
-  libBtn: {
-    flex: 1,
+  libraryBtn: {
     minHeight: layout.primaryCtaHeight,
+    backgroundColor: colors.surfaceSubtle,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radii.pill,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.sm,
+  },
+  libraryBtnText: {
+    fontFamily: fonts.semibold,
+    fontSize: 16,
+    color: colors.ink,
+  },
+  loadingCard: {
+    backgroundColor: colors.surfaceSubtle,
+    borderRadius: radii.card,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: spacing.xl,
+    alignItems: 'center',
+    gap: spacing.md,
+  },
+  loadingText: {
+    fontFamily: fonts.medium,
+    fontSize: 15,
+    lineHeight: 22,
+    color: colors.ink,
+    textAlign: 'center',
+  },
+  cancelPill: {
+    minHeight: 44,
+    paddingHorizontal: spacing.xl,
     borderRadius: radii.pill,
     borderWidth: 1,
     borderColor: colors.borderStrong,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.sm,
     backgroundColor: colors.surface,
+    justifyContent: 'center',
   },
-  libBtnText: {
+  cancelText: {
     fontFamily: fonts.semibold,
-    fontSize: 16,
+    fontSize: 15,
     color: colors.ink,
   },
-  captureBtn: {
-    flex: 1.35,
-    minHeight: layout.primaryCtaHeight,
-    borderRadius: radii.pill,
+  errorBox: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
+    alignItems: 'flex-start',
     gap: spacing.sm,
-    backgroundColor: colors.cta,
+    backgroundColor: colors.warningBg,
+    borderWidth: 1,
+    borderColor: colors.warningBorder,
+    borderRadius: radii.panel,
+    padding: spacing.lg,
   },
-  captureBtnText: {
-    fontFamily: fonts.semibold,
-    fontSize: 16,
-    color: colors.surface,
+  errorText: {
+    flex: 1,
+    fontFamily: fonts.medium,
+    fontSize: 14,
+    lineHeight: 20,
+    color: colors.ink,
   },
-  disabledBtn: {
-    backgroundColor: colors.disabledBg,
+  caption: {
+    fontFamily: fonts.regular,
+    fontSize: 13,
+    lineHeight: 18,
+    color: colors.inkMutedOnWhite,
+    textAlign: 'center',
   },
 });
