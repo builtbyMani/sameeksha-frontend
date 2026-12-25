@@ -9,12 +9,22 @@ import {
   getDisplayCards,
   isScannerBlocked,
   normalizeCardProvenance,
+  dedupeSentences,
   normalizeEvaluateResponse,
   normalizeHealth,
   parseApiError,
   validateEvaluateRequest,
 } from '../src/lib/apiAdapter';
-import { fuzzySearchSeed, lookupOverlayEntry } from '../src/lib/fuzzySearch';
+import {
+  fuzzySearchSeed,
+  getDidYouMean,
+  isExactSearchMatch,
+  lookupOverlayEntry,
+} from '../src/lib/fuzzySearch';
+import {
+  buildPatientView,
+  containsTechnicalWords,
+} from '../src/lib/patientView';
 import {
   buildVoiceCacheKey,
   buildVoiceQueryPayload,
@@ -617,7 +627,7 @@ describe('home status summary (calm one-card presentation)', () => {
     provenance: { ddinter_available: true },
   };
 
-  it('summarises graded alerts + unknown pairs in one card, no degraded banner', () => {
+  it('patient-simple dangerous card + plain gaps line, counts in doctor layer', () => {
     const evaluation = normalizeEvaluateResponse({
       ...fullEngine,
       status: 'ACTION_REQUIRED',
@@ -631,12 +641,15 @@ describe('home status summary (calm one-card presentation)', () => {
       unassessed: [{ type: 'unknown_severity_pairs', pair_count: 8 }],
     });
     const summary = buildHomeStatusSummary(evaluation);
-    assert.equal(summary.headline, '5 graded alerts to review');
-    assert.ok(
-      summary.segments.some((s) =>
-        s.includes('8 unknown-severity pairs UNASSESSED')
-      )
-    );
+    // Patient layer: one plain state + line + gaps line, no counts/jargon.
+    assert.equal(summary.headline, '🔴 Dangerous — ask doctor first');
+    assert.ok(summary.segments.some((s) => s.includes('could not be checked')));
+    for (const seg of [summary.headline, ...summary.segments]) {
+      assert.equal(containsTechnicalWords(seg), false, seg);
+      assert.ok(!/\b8\b/.test(seg), seg);
+    }
+    // Counts live in the doctor layer instead.
+    assert.equal(buildPatientView(evaluation).doctor.counts.unknownSeverityPairs, 8);
     // Complete live-engine result: unknown pairs are incomplete, not degraded.
     assert.equal(summary.isTrulyDegraded, false);
     assert.equal(summary.degradedLine, null);
@@ -646,7 +659,7 @@ describe('home status summary (calm one-card presentation)', () => {
     assert.equal(summary.detailCount, 6);
   });
 
-  it('unknown-only baseline is UNASSESSED-toned, never green, never degraded', () => {
+  it('unknown-only baseline is could-not-check, never green, never degraded', () => {
     const evaluation = normalizeEvaluateResponse({
       ...fullEngine,
       status: 'UNASSESSED_PRESENT',
@@ -657,8 +670,8 @@ describe('home status summary (calm one-card presentation)', () => {
     assert.equal(summary.tone, 'unassessed');
     assert.equal(summary.isAssessedClear, false);
     assert.equal(summary.isTrulyDegraded, false);
-    assert.match(summary.headline, /UNASSESSED/);
-    assert.ok(summary.segments.some((s) => s.includes('skin-applied')));
+    assert.equal(summary.headline, '⚪ Could not check — ask pharmacist');
+    assert.ok(summary.segments.some((s) => s.includes('could not check')));
     assert.equal(summary.hasNewGradedAlerts, false);
   });
 
@@ -671,7 +684,7 @@ describe('home status summary (calm one-card presentation)', () => {
     );
     const summary = buildHomeStatusSummary(evaluation);
     assert.equal(summary.isTrulyDegraded, true);
-    assert.match(summary.degradedLine ?? '', /Offline/);
+    assert.match(summary.degradedLine ?? '', /could not reach the checking service/);
     assert.equal(summary.isAssessedClear, false);
     assert.notEqual(summary.tone, 'clear');
   });
@@ -729,5 +742,504 @@ describe('fail-closed evaluation normalization', () => {
     assert.equal(norm.status, 'UNASSESSED');
     assert.equal(norm.degraded, true);
     assert.notEqual(norm.source, 'backend_engine');
+  });
+});
+
+describe('patient-simple 4-state result layer', () => {
+  const fullEngine = {
+    source: 'backend_engine',
+    counts_are_computed: true,
+    evidence_status: 'FULL',
+    provenance: { ddinter_available: true },
+  };
+  const salts = (addedBrand: string, addedSalt: string) => [
+    { name: 'telmisartan', source_brand: 'Telma-H', origin: 'baseline' },
+    { name: addedSalt, source_brand: addedBrand, origin: 'addition' },
+  ];
+  const patientText = (v: ReturnType<typeof buildPatientView>) =>
+    [v.headline, v.patientLine, v.gapsLine ?? ''].join(' ');
+
+  it('Pan 40 moderate + gaps: 🟡 check, plain line naming both, gaps line, no jargon/counts', () => {
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: salts('Pan 40', 'pantoprazole'),
+      grouped_cards: [
+        {
+          id: 'pan',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          title: 'Reduced antiplatelet effect',
+          mechanism_and_source:
+            'Pantoprazole may reduce activation. Pantoprazole may reduce activation.',
+          sub_alerts: [
+            {
+              pair: ['pantoprazole', 'telmisartan'],
+              severity: 'moderate',
+              mechanism: 'Pantoprazole may reduce activation.',
+              source: 'DDInter 2.0',
+            },
+          ],
+          provenance: [
+            { type: 'DDINTER_2_0', note: 'Pantoprazole may reduce activation.' },
+          ],
+        },
+      ],
+      unassessed: [{ type: 'unknown_severity_pairs', pair_count: 3 }],
+    });
+    const view = buildPatientView(evaluation);
+    assert.equal(view.state, 'check');
+    assert.equal(view.headline, 'Check with doctor');
+    assert.match(view.patientLine, /Pan 40/);
+    assert.match(view.patientLine, /Telma-H/);
+    assert.equal(
+      view.gapsLine,
+      'Some combinations could not be checked — ask pharmacist.'
+    );
+    assert.equal(containsTechnicalWords(patientText(view)), false, patientText(view));
+    assert.ok(!/\b3\b/.test(patientText(view)));
+    // Doctor layer: pair names + severity + source + counts, mechanism once.
+    assert.equal(view.doctor.pairs[0].pairLabel, 'Pantoprazole + Telmisartan');
+    assert.equal(view.doctor.pairs[0].severity, 'moderate');
+    assert.equal(view.doctor.pairs[0].source, 'DDInter 2.0');
+    assert.equal(view.doctor.counts.unknownSeverityPairs, 3);
+    const mech = view.doctor.pairs[0].mechanism;
+    assert.equal(mech.split('may reduce activation').length - 1, 1);
+    // Card mechanism + provenance copies of the same sentence are dropped.
+    assert.equal(view.doctor.cardRows[0].mechanism, '');
+    assert.equal(view.doctor.cardRows[0].provenance.length, 0);
+  });
+
+  it('ORS major: 🔴 dangerous wins over moderate and gaps', () => {
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: salts('ORS', 'potassium chloride'),
+      grouped_cards: [
+        { id: 'm', severity: 'moderate', delta_status: 'new_delta' },
+        {
+          id: 'ors',
+          severity: 'major',
+          delta_status: 'new_delta',
+          sub_alerts: [
+            { pair: ['potassium chloride', 'telmisartan'], severity: 'major' },
+          ],
+        },
+      ],
+      unassessed: [{ type: 'pair_coverage_gap', pair_count: 2 }],
+    });
+    const view = buildPatientView(evaluation);
+    assert.equal(view.state, 'dangerous');
+    assert.equal(view.headline, 'Dangerous — ask doctor first');
+    assert.match(view.patientLine, /ORS/);
+    assert.ok(view.gapsLine);
+    assert.equal(view.doctor.counts.coverageGapPairs, 2);
+    assert.equal(containsTechnicalWords(patientText(view)), false);
+  });
+
+  it('Benadryl moderate + variant to confirm: 🟡 with gaps line, never green', () => {
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: salts('Benadryl', 'diphenhydramine'),
+      grouped_cards: [{ id: 'b', severity: 'moderate', delta_status: 'new_delta' }],
+      unassessed: [
+        { type: 'variant_confirm', input: 'Benadryl variant', detail: 'Confirm exact variant.' },
+      ],
+    });
+    const view = buildPatientView(evaluation);
+    assert.equal(view.state, 'check');
+    assert.match(view.patientLine, /Benadryl/);
+    assert.ok(view.gapsLine);
+    assert.equal(view.doctor.counts.otherUnassessed, 1);
+  });
+
+  it('cetirizine 0 graded + unknown gaps: ⚪ could not check, not green', () => {
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'UNASSESSED_PRESENT',
+      salts: salts('Cetirizine', 'cetirizine'),
+      grouped_cards: [],
+      unassessed: [{ type: 'unknown_severity_pairs', pair_count: 4 }],
+    });
+    const view = buildPatientView(evaluation);
+    assert.equal(view.state, 'could_not_check');
+    assert.equal(view.headline, 'Could not check — ask pharmacist');
+    assert.match(view.patientLine, /Cetirizine/);
+    assert.equal(view.gapsLine, null);
+    assert.equal(containsTechnicalWords(patientText(view)), false);
+  });
+
+  it('minor only maps to 🟡 check, never green; green only when complete and clear', () => {
+    const minorEval = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      grouped_cards: [{ id: 'mi', severity: 'minor', delta_status: 'new_delta' }],
+      unassessed: [],
+    });
+    assert.equal(buildPatientView(minorEval).state, 'check');
+
+    const clearEval = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'NO_NEW_ALERTS_ASSESSED',
+      grouped_cards: [],
+      unassessed: [],
+    });
+    const clear = buildPatientView(clearEval);
+    assert.equal(clear.state, 'no_problem');
+    assert.equal(
+      clear.headline,
+      'No problem found in the pairs we could check'
+    );
+    assert.ok(!/safe/i.test(patientText(clear)));
+    // A topical (skin) item revokes green.
+    assert.equal(
+      buildPatientView(clearEval, { topicalCount: 1 }).state,
+      'could_not_check'
+    );
+  });
+
+  it('backend patient_line is used when plain, dropped when technical', () => {
+    const plain = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      grouped_cards: [
+        {
+          id: 'x',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          patient_line: 'Pan 40 may not suit your regular Telma-H. Please check with your doctor.',
+        },
+      ],
+      unassessed: [],
+    });
+    assert.match(buildPatientView(plain).patientLine, /^Pan 40 may not suit/);
+
+    const technical = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      grouped_cards: [
+        {
+          id: 'x',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          patient_line: 'DDInter moderate severity pair, coverage gap remains.',
+        },
+      ],
+      unassessed: [],
+    });
+    const view = buildPatientView(technical);
+    assert.equal(containsTechnicalWords(view.patientLine), false, view.patientLine);
+    assert.ok(!view.patientLine.includes('DDInter'));
+  });
+
+  it('mechanism_overlay OBJECT: doctor mechanism/caveat/badge/sources shown, patient layer clean', () => {
+    // Backend-realistic payload: sub_alerts[].mechanism_overlay is an
+    // object (or null), never a string.
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: salts('Pan 40', 'pantoprazole'),
+      grouped_cards: [
+        {
+          id: 'pan-hctz',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          title: 'Magnesium lowering',
+          patient_line:
+            'If this acidity medicine is used for a long time, it and the water tablet in your BP medicine can both lower magnesium, an important body salt. Please ask your doctor whether a blood test is needed.',
+          sub_alerts: [
+            {
+              pair: ['hydrochlorothiazide', 'pantoprazole'],
+              severity: 'moderate',
+              mechanism:
+                'DDInter 2.0 severity row; bulk data carries no mechanism text.',
+              mechanism_overlay: {
+                mechanism:
+                  'Additive magnesium lowering with prolonged use (hypothesised, not proven).',
+                patient_line:
+                  'Both can lower magnesium, an important body salt.',
+                badge: 'clinician-review-pending',
+                sources: [
+                  {
+                    title: 'Pantoprazole prescribing information (DailyMed)',
+                    url: 'https://dailymed.nlm.nih.gov/example',
+                    accessed: '2026-12-25',
+                  },
+                ],
+                caveat: 'Duration-dependent; not proven at short courses.',
+                evidence_strength: 'label_warning_duration_dependent',
+                clinician_action: 'Consider serum magnesium monitoring.',
+              },
+            },
+            {
+              pair: ['pantoprazole', 'telmisartan'],
+              severity: 'moderate',
+              mechanism: 'Base mechanism when overlay is null.',
+              mechanism_overlay: null,
+            },
+            {
+              pair: ['atorvastatin', 'pantoprazole'],
+              severity: 'minor',
+              mechanism: 'Base mechanism when overlay mechanism is empty.',
+              mechanism_overlay: { mechanism: '', badge: 'x', sources: [] },
+            },
+          ],
+        },
+      ],
+      unassessed: [],
+    });
+    const view = buildPatientView(evaluation);
+    const overlayPair = view.doctor.pairs[0];
+    assert.match(overlayPair.mechanism, /Additive magnesium lowering/);
+    assert.equal(overlayPair.overlayBadge, 'clinician-review-pending');
+    assert.match(overlayPair.overlayCaveat ?? '', /Duration-dependent/);
+    assert.equal(
+      overlayPair.overlayEvidenceStrength,
+      'label_warning_duration_dependent'
+    );
+    assert.match(overlayPair.overlaySources?.[0] ?? '', /DailyMed/);
+    assert.match(overlayPair.action ?? '', /serum magnesium/);
+    // Null / empty-mechanism overlays fall through to sub.mechanism.
+    assert.equal(
+      view.doctor.pairs[1].mechanism,
+      'Base mechanism when overlay is null.'
+    );
+    assert.equal(
+      view.doctor.pairs[2].mechanism,
+      'Base mechanism when overlay mechanism is empty.'
+    );
+    // "body salt" plain line is shown, not dropped for the word salt.
+    assert.match(view.patientLine, /body salt/);
+    // No overlay/doctor detail leaks into the patient layer.
+    assert.ok(!/hypothesised|clinician-review|DailyMed|Duration-dependent/.test(patientText(view)));
+  });
+
+  it('containsTechnicalWords rejects salt names, counts and directive/all-clear phrasing', () => {
+    for (const salt of [
+      'telmisartan',
+      'pantoprazole',
+      'atorvastatin',
+      'hydrochlorothiazide',
+      'diphenhydramine',
+      'potassium chloride',
+      'sodium citrate',
+      'glimepiride',
+      'metformin',
+      'aspirin',
+    ]) {
+      assert.equal(
+        containsTechnicalWords(`This may clash with ${salt}. Ask your doctor.`),
+        true,
+        salt
+      );
+    }
+    for (const line of [
+      'We found 3 pairs to check with your doctor.',
+      'There are 2 alerts for your doctor.',
+      'Stop this medicine and ask your doctor.',
+      'Start this medicine after asking your doctor.',
+      'Do not take this with your regular medicine.',
+      "Don't take this with your regular medicine.",
+      'You can take this with your regular medicine.',
+      'No conflicts were found in the pairs we could check.',
+      'No conflict was found.',
+      'All clear for your regular medicines.',
+      'All-clear for your regular medicines.',
+      'A hidden salt duplication needs a doctor check.',
+    ]) {
+      assert.equal(containsTechnicalWords(line), true, line);
+    }
+    // Plain phrases stay allowed, including "body salt".
+    for (const line of [
+      'Both can lower magnesium, an important body salt. Please ask your doctor.',
+      'Pan 40 may not suit your regular Telma-H. Please check with your doctor.',
+      'This drink contains potassium, and your BP medicine can also raise potassium.',
+      'No problem found in the pairs we could check',
+    ]) {
+      assert.equal(containsTechnicalWords(line), false, line);
+    }
+  });
+
+  it('backend patient_line naming a salt or giving a directive is dropped for fallback', () => {
+    for (const badLine of [
+      'Pantoprazole may not suit telmisartan. Please check with your doctor.',
+      'You can take Pan 40 with your regular medicine.',
+      'All clear: no conflicts in 3 pairs.',
+    ]) {
+      const evaluation = normalizeEvaluateResponse({
+        ...fullEngine,
+        status: 'ACTION_REQUIRED',
+        salts: salts('Pan 40', 'pantoprazole'),
+        grouped_cards: [
+          {
+            id: 'x',
+            severity: 'moderate',
+            delta_status: 'new_delta',
+            patient_line: badLine,
+            sub_alerts: [
+              { pair: ['pantoprazole', 'telmisartan'], severity: 'moderate' },
+            ],
+          },
+        ],
+        unassessed: [],
+      });
+      const view = buildPatientView(evaluation);
+      assert.ok(!view.patientLine.includes(badLine), badLine);
+      assert.match(view.patientLine, /Pan 40/);
+      assert.equal(containsTechnicalWords(view.patientLine), false, view.patientLine);
+    }
+  });
+
+  it('source_brand null: fallback names added medicine, never regular salt, correct grammar', () => {
+    const noBrands = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: [
+        { name: 'telmisartan', source_brand: null, origin: 'baseline' },
+        { name: 'pantoprazole', source_brand: null, origin: 'addition' },
+      ],
+      grouped_cards: [
+        {
+          id: 'x',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          sub_alerts: [
+            { pair: ['pantoprazole', 'telmisartan'], severity: 'moderate' },
+          ],
+        },
+      ],
+      unassessed: [],
+    });
+    const view = buildPatientView(noBrands);
+    assert.equal(
+      view.patientLine,
+      'Pantoprazole may not suit one of your regular medicines. Please check with your doctor.'
+    );
+    assert.ok(!/telmisartan|each other/i.test(view.patientLine));
+
+    const addedBrandOnly = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: [
+        { name: 'telmisartan', source_brand: null, origin: 'baseline' },
+        { name: 'pantoprazole', source_brand: 'Pan 40', origin: 'addition' },
+      ],
+      grouped_cards: [
+        {
+          id: 'x',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          sub_alerts: [
+            { pair: ['pantoprazole', 'telmisartan'], severity: 'moderate' },
+          ],
+        },
+      ],
+      unassessed: [],
+    });
+    assert.equal(
+      buildPatientView(addedBrandOnly).patientLine,
+      'Pan 40 may not suit one of your regular medicines. Please check with your doctor.'
+    );
+  });
+
+  it('dedupeSentences removes a repeated mechanism sentence', () => {
+    assert.equal(
+      dedupeSentences('Raises bleeding risk. Raises bleeding risk. Monitor INR.'),
+      'Raises bleeding risk. Monitor INR.'
+    );
+  });
+});
+
+describe('did-you-mean search (confirm-required, never auto-add)', () => {
+  it('citrizen suggests Cetirizine first and requires confirmation', () => {
+    const results = fuzzySearchSeed('citrizen', 6);
+    assert.ok(results.length > 0);
+    assert.equal(results[0].name, 'Cetirizine');
+    assert.equal(getDidYouMean('citrizen', results)?.name, 'Cetirizine');
+    assert.equal(isExactSearchMatch('citrizen', results), false);
+  });
+
+  it('correct cetirizine is exact, Cetirizine first, no did-you-mean', () => {
+    const results = fuzzySearchSeed('cetirizine', 6);
+    assert.equal(results[0].name, 'Cetirizine');
+    assert.equal(getDidYouMean('cetirizine', results), null);
+    assert.equal(isExactSearchMatch('cetirizine', results), true);
+  });
+
+  it('unmapped text yields no suggestion to silently add', () => {
+    const results = fuzzySearchSeed('xyzqqunknown', 6);
+    assert.equal(results.length, 0);
+    assert.equal(getDidYouMean('xyzqqunknown', results), null);
+  });
+});
+
+import { PdfExportError, runPdfExport, type PdfExportDeps } from '../src/lib/pdfExportLogic';
+
+describe('runPdfExport (Save summary as PDF)', () => {
+  const okDeps = (over: Partial<PdfExportDeps> = {}): PdfExportDeps => ({
+    printToFile: async () => ({ uri: 'file:///cache/summary.pdf' }),
+    verifyFile: () => true,
+    isShareAvailable: async () => true,
+    shareFile: async () => {},
+    printHtml: async () => {},
+    ...over,
+  });
+
+  it('shares the verified generated PDF', async () => {
+    let sharedUri = '';
+    const out = await runPdfExport('<html>summary</html>', okDeps({
+      shareFile: async (uri) => { sharedUri = uri; },
+    }));
+    assert.deepEqual(out, { kind: 'shared', uri: 'file:///cache/summary.pdf' });
+    assert.equal(sharedUri, 'file:///cache/summary.pdf');
+  });
+
+  it('falls back to native print dialog when sharing unavailable', async () => {
+    let printed = '';
+    const out = await runPdfExport('<html>s</html>', okDeps({
+      isShareAvailable: async () => false,
+      printHtml: async (h) => { printed = h; },
+    }));
+    assert.equal(out.kind, 'print_dialog');
+    assert.equal(printed, '<html>s</html>');
+  });
+
+  it('falls back to print dialog when generation rejects or file empty', async () => {
+    const out1 = await runPdfExport('<html>s</html>', okDeps({
+      printToFile: async () => { throw new Error('native print failed'); },
+    }));
+    assert.equal(out1.kind, 'print_dialog');
+    const out2 = await runPdfExport('<html>s</html>', okDeps({ verifyFile: () => false }));
+    assert.equal(out2.kind, 'print_dialog');
+  });
+
+  it('throws readable PdfExportError, never silent, when every path fails', async () => {
+    await assert.rejects(
+      runPdfExport('<html>s</html>', okDeps({
+        shareFile: async () => { throw new Error('no activity'); },
+        printHtml: async () => { throw new Error('printer unavailable'); },
+      })),
+      (err: unknown) => err instanceof PdfExportError && /Could not save the summary PDF/.test(err.message)
+    );
+    await assert.rejects(runPdfExport('  ', okDeps()), PdfExportError);
+  });
+
+  it('maps print-dialog cancel to a neutral outcome, not an error', async () => {
+    // expo-print iOS cancel rejections:
+    for (const message of ['Printing did not complete', 'Printer picker has been cancelled']) {
+      const out = await runPdfExport('<html>s</html>', okDeps({
+        isShareAvailable: async () => false,
+        printHtml: async () => { throw new Error(message); },
+      }));
+      assert.equal(out.kind, 'print_cancelled', message);
+    }
+  });
+
+  it('bounds a hung native stage with timeout then falls back', async () => {
+    const out = await runPdfExport('<html>s</html>', okDeps({
+      printToFile: () => new Promise(() => {}),
+    }), 30);
+    assert.equal(out.kind, 'print_dialog');
   });
 });

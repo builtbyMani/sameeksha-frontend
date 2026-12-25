@@ -1,57 +1,160 @@
-# Sanjeevani — Expo Mobile Frontend
+# Sameeksha — Patient App
 
-Mobile app (Expo, React Native, TypeScript, Expo Router) for checking medicine interactions alongside regular daily prescriptions, connected to the [sameeksha](https://github.com/builtbyMani/sameeksha) backend.
+**Expo / React Native frontend for [Sameeksha](https://github.com/builtbyMani/sameeksha),
+the delta-first medication reconciliation platform.**
+
+> Medscape checks one prescription. Sameeksha catches what happens when
+> three Indian doctors don't talk.
+
+This app is the patient-facing surface: scan a medicine strip, check it
+against your regular medicines, hear the answer in English or Telugu, and
+save a summary PDF for your doctor or pharmacist. All clinical evaluation
+happens in the deterministic backend engine — the app never invents a
+clinical answer.
+
+**Team Shouryanga — Manikanta Srigade & Manasa Patra**
+Avishkaar Season 4, Physical Track finals build. Synthetic demo patient
+only; not for clinical use. (Internal codename: Sanjeevani — Expo slug and
+bundle IDs still carry it; display branding is Sameeksha.)
+
+---
+
+## Patient UI rule
+
+The patient layer is a traffic light with one plain line. Nothing else.
+
+| Signal | Meaning |
+| --- | --- |
+| 🔴 Dangerous | Ask your doctor first |
+| 🟡 Check with doctor | A possible problem needs review |
+| ⚪ Could not check | Ask a pharmacist — never shown as safe |
+| 🟢 No problem found | In the pairs we could check — never worded as "safe" |
+
+All technical detail — pair names, severity, mechanisms, coverage counts —
+lives only in the expandable **Doctor & pharmacist details** layer. Unknown
+severity can never render green. The home screen shows one calm status
+card, not a wall of warnings. The app never tells a patient to start or
+stop a medicine.
 
 ## Features
 
-- **Home (`app/(tabs)/index.tsx`)** — Scan a medicine strip (`expo-image-picker` camera/photo library — `expo-camera` is not used), search by brand or salt, toggle common medicines, review one calm status-summary card (details expandable; unknown-severity stays UNASSESSED and never renders green), search top Indian brands locally, and ask questions by voice (`en-IN` / `te-IN`).
-- **Compare (`app/(tabs)/sandbox.tsx`)** — Compare 2 to 5 medicines together with client-side privacy guard against names, phone numbers, and IDs.
-- **Medicines (`app/(tabs)/care-link.tsx`)** — View regular daily medicines, adjust kidney test reading (`eGFR`) with threshold haptics, inspect the kidney reading chart (`react-native-svg`; single today point only — no prior readings are recorded, so no trend is drawn), and export a printable PDF summary (`expo-print` + `expo-sharing`).
-- **Confirm-before-evaluate strip scan** — Resizes captured images to `<= 1600px` and re-POSTs confirmed brands to the stateless `/api/v1/demo/scan-strip` endpoint (30 s timeout, `OCR_TIMEOUT_MS`).
-- **Voice assistant (`src/components/VoiceAssistantBar.tsx`)** — Push-to-talk recording (`expo-audio`, max 25 s / 2 MiB), 6 English & Telugu quick-ask chips plus rotating examples (backend recognises 34 deterministic question forms — see backend `docs/voice-grammar.md`), 4.5 s server TTS vs native `expo-speech` race (`VOICE_TTS_RACE_MS`), PHI-free payloads, and strict on-screen confirmation gating.
+- **Home** — scan a medicine strip (camera or photo library via
+  `expo-image-picker`), search Indian brands and salts (fuzzy, with
+  "did you mean" suggestions — never a blank result for a common drug),
+  toggle common medicines, and see one calm status card.
+- **Confirm-before-evaluate scan** — lookalike brands (Zerodol-P vs
+  Zerodol-SP, Telma vs Telma-H) force a confirm tap. Nothing is evaluated
+  until the exact strip is confirmed. Images are resized to ≤1600 px
+  before upload.
+- **Compare** — check 2–5 medicines together, with a client-side privacy
+  guard that blocks names, phone numbers and IDs from being sent.
+- **Medicines (Care Link)** — regular daily medicines, kidney function
+  (eGFR) adjustment with threshold haptics, and **Save summary as PDF**:
+  bounded generation, verified file, share sheet with print-dialog
+  fallback, and a loud readable error if export fails — never a dead
+  button. Degraded/offline results are stamped as such in the PDF.
+- **Voice assistant** — push-to-talk in English (`en-IN`) and Telugu
+  (`te-IN`), 6 quick-ask chips, deterministic backend intents, PHI-free
+  payloads, strict confirm gating. Server speech races native device
+  speech so an answer is never spoken twice and never hangs.
+- **Honest degraded states** — if the backend is unreachable or its
+  database is not loaded, results are labelled degraded + `UNASSESSED`.
+  A green card appears only for a complete live-engine check. Offline
+  fallback uses a small built-in rule set and says so.
 
-## Backend Endpoints Used
+## Setup
 
-Expects the `sameeksha` FastAPI server (`uvicorn backend.main:app --host 0.0.0.0 --port 8000`):
+Requires Node.js and the Sameeksha backend running (see the
+[backend README](https://github.com/builtbyMani/sameeksha) — Python 3.12,
+`uvicorn backend.main:app --host 0.0.0.0 --port 8000`, started at least
+one minute before presenting for OCR pre-warm).
 
-- `GET /api/v1/health`
-- `POST /api/v1/demo/evaluate`
-- `GET /api/v1/demo/scan-health`
-- `POST /api/v1/demo/scan-strip`
-- `GET /api/v1/demo/voice-health`
-- `POST /api/v1/demo/voice-prewarm`
-- `POST /api/v1/demo/voice-query`
-- `POST /api/v1/demo/voice-stt`
-- `POST /api/v1/demo/voice-tts`
-
-No API keys (`SARVAM_API_KEY`, `GROQ_API_KEY`, etc.) belong in this frontend app — they stay strictly on the backend server.
-
-## Local Setup
-
-```powershell
+```bash
+git clone https://github.com/builtbyMani/sameeksha-frontend.git
+cd sameeksha-frontend
+git checkout fork/overnight-2026-12-25
 npm install
-Copy-Item .env.example .env   # Windows PowerShell; macOS/Linux: cp .env.example .env
-# Edit EXPO_PUBLIC_API_URL in .env (or tap the Settings icon in-app):
-#   iOS simulator:    http://localhost:8000
-#   Android emulator: http://10.0.2.2:8000
-#   Physical phone:   http://<YOUR-LAN-IP>:8000
-
+cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 npx expo start -c
 ```
+
+Then scan the QR code with Expo Go, or press `a` / `i` for an emulator.
+
+## Backend URL configuration
+
+Set `EXPO_PUBLIC_API_URL` in `.env`, or tap the Settings icon in-app
+(persisted on-device):
+
+| Target | URL |
+| --- | --- |
+| iOS simulator | `http://localhost:8000` |
+| Android emulator | `http://10.0.2.2:8000` |
+| Physical phone | `http://<YOUR-LAN-IP>:8000` |
+
+The phone and backend laptop must be on the same Wi-Fi, and the backend
+must bind `0.0.0.0`, not `127.0.0.1`. Settings "Check again" tests a draft
+address without saving it; the health dot reflects only the saved address
+and is marked stale if older than 90 seconds. "Ready" means the engine and
+DDInter database are loaded; strip scanning is claimed ready only when OCR
+and the lexicon are loaded too.
+
+No API keys belong in this app. `SARVAM_API_KEY` and `GROQ_API_KEY` stay on
+the backend server only.
+
+**Cleartext HTTP:** the demo backend runs on a trusted LAN over plain HTTP
+(Android `usesCleartextTraffic`, iOS local-networking exception). The app
+warns on plain-HTTP addresses and requires a second-tap confirmation for
+public hosts. Use HTTPS for any server outside a trusted LAN; never use
+plain HTTP on public Wi-Fi.
+
+## Backend endpoints used
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/health` | Engine readiness |
+| `POST` | `/api/v1/demo/evaluate` | Delta reconciliation |
+| `GET` | `/api/v1/demo/scan-health` | OCR readiness |
+| `POST` | `/api/v1/demo/scan-strip` | Strip OCR + confirm tiers |
+| `GET` | `/api/v1/demo/voice-health` | Speech provider status |
+| `POST` | `/api/v1/demo/voice-prewarm` | Chip answer pre-generation |
+| `POST` | `/api/v1/demo/voice-query` | Voice intent router |
+| `POST` | `/api/v1/demo/voice-stt` | Speech-to-text |
+| `POST` | `/api/v1/demo/voice-tts` | Text-to-speech |
 
 ## Checks
 
 ```bash
-npm run typecheck   # tsc --noEmit
-npm test            # Node built-in test runner (unit tests for adapter, PHI guard, search, voice)
+npm run typecheck   # tsc --noEmit, strict
+npm test            # core + flows suites (Node test runner)
 npx expo config --type public
 ```
 
-## Notes
+Typecheck clean and **88 tests passing** (1 todo) on this branch, verified
+25 Dec 2026 — including PDF export regression tests, PHI guard, search,
+voice logic and degraded-state handling.
 
-- Offline fallback evaluates a small built-in rule set and does not replace live backend database checks. Normalization fails closed: a missing/unrecognised `source`, `ddinter_available !== true`, or a missing/unrecognised/degraded `evidence_status` forces the result degraded + `UNASSESSED` (never assessed-clear); only a legit `backend_engine` + DDInter-available + `evidence_status=FULL` result keeps its status/counts. Degraded/offline/unassessed results are labelled as such in-app and in the shared PDF (one shared completeness helper drives the cards, Medicines tab and PDF stamps); a green "no new conflicts" card only appears for a complete live-engine check (`NO_NEW_ALERTS_ASSESSED`, not degraded, nothing unassessed, no missing labs, and no skin-applied/topical items — topical items are UNASSESSED for systemic interactions and suppress/reword the green card and PDF line).
-- The patient shown is a synthetic demo patient (Ramesh Rao), not a real person.
-- Server address and language are persisted on-device (`expo-file-system` `File` in `Paths.document`). Settings "Check again" tests the draft address locally and shows the result in the modal only — it never changes the saved address or the global health dot; an invalid draft shows an inline error instead of silently testing/saving the default. Global health (saved address only) refreshes on focus, on save, and every 30 s, and is marked stale/unknown if it is older than 90 s. "Ready" means the medicine-check engine + DDInter are loaded; strip scanning is claimed ready only when OCR is ready/available and the lexicon is loaded, otherwise the Settings copy says so separately.
-- Cleartext HTTP: the demo backend runs on a trusted LAN over `http://<LAN-IP>:8000`, so Android sets `usesCleartextTraffic: true` in `app.json`. That Android flag is **global** (all hosts) — Expo config cannot scope it to private/LAN hosts without a native network-security config — while iOS is scoped via `NSAllowsLocalNetworking`. To compensate, Settings warns on any plain-HTTP address, and a non-private (public) `http://` host requires an explicit second-tap "Save anyway" confirmation; use `https://` for any server outside a trusted home/hospital LAN and never use plain HTTP on public Wi-Fi.
-- Clinical guidance only — always confirm medicine changes with a doctor or pharmacist.
-- CDSCO: intended/likely Class B, not yet licensed. Supports NABH MOM.4.e documentation — not NABH-compliant.
+## Project structure
+
+```text
+app/(tabs)/index.tsx      Home — scan, search, status card
+app/(tabs)/sandbox.tsx    Compare 2–5 medicines
+app/(tabs)/care-link.tsx  Medicines, eGFR, PDF summary
+src/components/           Voice bar, scan modal, confirm sheet, cards
+src/lib/                  API client/adapter, PDF export, PHI guard,
+                          fuzzy search, patient view model, voice logic
+src/data/                 Top Indian brands and demo seed data
+src/state/ src/theme/     App state and design tokens
+tests/                    Core and flow test suites
+```
+
+## Status and caveats
+
+- Synthetic demo patient (Ramesh Rao) — not a real person, not real data.
+- Decision support only. Always confirm medicine changes with a doctor or
+  pharmacist. `UNASSESSED` means could not check, not safe.
+- CDSCO: intended/likely Class B, subject to classification, not yet
+  licensed. Supports NABH MOM.4.e documentation — not NABH-compliant.
+- Real foil-strip OCR accuracy and clinical accuracy are unmeasured; no
+  accuracy figure should be quoted.
+- Backend: [builtbyMani/sameeksha](https://github.com/builtbyMani/sameeksha)
+  (demo branch `demo/peak-2026-12-25`).

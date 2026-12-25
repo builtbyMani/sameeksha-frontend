@@ -212,8 +212,27 @@ function buildIndex(): SearchItem[] {
 
 const INDEX = buildIndex();
 
+/**
+ * Consonant skeleton: first letter + consonants/digits, doubles collapsed.
+ * Vowel spelling varies a lot in typed medicine names ("citrizen" for
+ * cetirizine — both skeleton to "ctrzn"), so skeleton equality is a
+ * strong suggestion signal. Suggestions still require a confirm tap.
+ */
+export function consonantSkeleton(value: string): string {
+  const n = norm(value);
+  if (!n) return '';
+  let out = n[0];
+  for (const ch of n.slice(1)) {
+    if ('aeiou'.includes(ch)) continue;
+    if (out[out.length - 1] === ch) continue;
+    out += ch;
+  }
+  return out;
+}
+
 function scoreItem(item: SearchItem, qNorm: string): number {
   let best = 0;
+  const qSkeleton = consonantSkeleton(qNorm);
   for (const key of item.searchKeys) {
     if (!key) continue;
     if (key === qNorm) best = Math.max(best, 100);
@@ -224,8 +243,33 @@ function scoreItem(item: SearchItem, qNorm: string): number {
       if (dist === 1) best = Math.max(best, 66);
       else if (dist === 2 && qNorm.length >= 6) best = Math.max(best, 56);
     }
+    // Vowel-variant spelling ("citrizen" -> cetirizine): same consonant
+    // skeleton, or one consonant off on a longer name.
+    if (qSkeleton.length >= 4) {
+      const kSkeleton = consonantSkeleton(key);
+      if (kSkeleton === qSkeleton) best = Math.max(best, 82);
+      else if (
+        qSkeleton.length >= 5 &&
+        Math.abs(kSkeleton.length - qSkeleton.length) <= 1 &&
+        levenshtein(qSkeleton, kSkeleton) === 1
+      ) {
+        best = Math.max(best, 62);
+      }
+    }
   }
   if (best === 0) return 0;
+  // The medicine whose NAME is exactly what was typed outranks a
+  // combination brand that merely contains it ("cetirizine" must show
+  // Cetirizine before Cheston Cold).
+  if (norm(item.name) === qNorm) best += 12;
+  // Same for vowel-variant spelling: the medicine whose NAME skeleton
+  // matches ("citrizen" -> Cetirizine) outranks a combination brand
+  // that merely contains it (Cheston Cold).
+  else if (
+    qSkeleton.length >= 4 &&
+    consonantSkeleton(item.name) === qSkeleton
+  )
+    best += 12;
   // Prefer committed brand/overlay matches over raw salt rows on ties.
   if (item.kind === 'brand') best += 4;
   else if (item.kind === 'overlay') best += 2;
@@ -291,3 +335,32 @@ export const SEED_META = {
   knownSaltCount: Object.keys(seedData.known_salts || {}).length,
   ayushCount: (seedData.ayush_inputs || []).length,
 } as const;
+
+/**
+ * Did-you-mean for a typed query: the top suggestion when what was typed
+ * is not itself an exact known name. Confirm-required by contract —
+ * callers must ask ("Did you mean X?") and only add on an explicit
+ * confirm tap; a fuzzy hit is never auto-added, and unmapped typed text
+ * is never silently added either.
+ */
+export function getDidYouMean(
+  query: string,
+  results: SearchItem[]
+): SearchItem | null {
+  const qNorm = norm(query);
+  if (!qNorm || results.length === 0) return null;
+  const exact = results.some(
+    (item) => norm(item.name) === qNorm || item.searchKeys.includes(qNorm)
+  );
+  if (exact) return null;
+  return results[0];
+}
+
+/** True when the typed text is exactly a known medicine name/key. */
+export function isExactSearchMatch(query: string, results: SearchItem[]): boolean {
+  const qNorm = norm(query);
+  if (!qNorm) return false;
+  return results.some(
+    (item) => norm(item.name) === qNorm || item.searchKeys.includes(qNorm)
+  );
+}

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Alert,
   Pressable,
@@ -38,10 +38,17 @@ export default function MedicinesScreen() {
     potassium,
     setEgfr,
     evaluation,
+    evalLoading,
+    evalError,
   } = useAppState();
 
   const [trendOpen, setTrendOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const exportingRef = useRef(false);
+  const [exportStatus, setExportStatus] = useState<{
+    kind: 'success' | 'info' | 'error';
+    message: string;
+  } | null>(null);
 
   const { hasNewDrugConflict, hasLabDriftAlert } = getCareLinkAlertState(evaluation);
   const activeEscalations = getActiveEscalationCount(evaluation);
@@ -58,22 +65,73 @@ export default function MedicinesScreen() {
     );
   };
 
-  const handleExportPdf = async () => {
-    if (exporting) return;
+  const doExportPdf = async (stale: boolean) => {
+    // Ref guard: state alone lets a same-tick double-tap through.
+    if (exportingRef.current) return;
+    exportingRef.current = true;
     setExporting(true);
+    setExportStatus(null);
     try {
-      await exportReconciliationPdf({
+      const outcome = await exportReconciliationPdf({
         addedStrips,
         topicalNotices,
         egfr,
         potassium,
         evaluation,
+        stale,
       });
-    } catch {
-      Alert.alert('Could not save PDF', 'Please try again.');
+      // Only the share path proves a PDF exists. The print dialog resolving
+      // (Android: on display) does not prove the user saved anything, and a
+      // cancelled dialog is a neutral choice, not an error.
+      setExportStatus(
+        outcome.kind === 'shared'
+          ? { kind: 'success', message: 'Summary PDF ready.' }
+          : outcome.kind === 'print_cancelled'
+          ? {
+              kind: 'info',
+              message:
+                'Print cancelled — no PDF was saved. Tap “Save summary as PDF” to try again.',
+            }
+          : {
+              kind: 'info',
+              message:
+                'Print dialog opened — choose “Save as PDF” there to finish saving. If you close it without saving, no PDF is saved yet.',
+            }
+      );
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Could not save the summary PDF. Please try again.';
+      // Inline banner (Alert alone is easy to miss / no-op on some surfaces).
+      setExportStatus({ kind: 'error', message });
+      Alert.alert('Could not save summary PDF', message);
     } finally {
+      exportingRef.current = false;
       setExporting(false);
     }
+  };
+
+  const handleExportPdf = () => {
+    if (exportingRef.current) return;
+    if (evalLoading) {
+      Alert.alert(
+        'Check still running',
+        'Wait for the current medicine check to finish so the summary matches the list on screen.',
+        [{ text: 'Okay', style: 'default' }]
+      );
+      return;
+    }
+    if (evalError) {
+      Alert.alert(
+        'Last check failed',
+        'The findings may be stale or offline. Export anyway with a STALE/OFFLINE stamp?',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Export stamped', onPress: () => void doExportPdf(true) },
+        ]
+      );
+      return;
+    }
+    void doExportPdf(false);
   };
 
   return (
@@ -208,13 +266,34 @@ export default function MedicinesScreen() {
         onPress={handleExportPdf}
         disabled={exporting}
         accessibilityRole="button"
+        accessibilityLabel={
+          exporting
+            ? 'Creating PDF summary'
+            : evalLoading
+            ? 'Save summary as PDF, wait for the current check to finish'
+            : 'Save summary as PDF'
+        }
+        accessibilityState={{ disabled: exporting, busy: exporting }}
         style={styles.pdfBtn}
       >
         <FileText size={19} strokeWidth={1.85} color={colors.ink} />
         <Text style={styles.pdfBtnText}>
-          {exporting ? 'Creating PDF…' : 'Save summary as PDF'}
+{exporting
+            ? 'Creating PDF…'
+            : evalLoading
+            ? 'Save summary as PDF — wait for check'
+            : 'Save summary as PDF'}
         </Text>
       </Pressable>
+
+      {exportStatus ? (
+        <View
+          style={exportStatus.kind === 'error' ? styles.warnCard : styles.topicalCard}
+          accessibilityRole="alert"
+        >
+          <Text style={styles.alertBody}>{exportStatus.message}</Text>
+        </View>
+      ) : null}
 
       <Text style={styles.footerNote}>
         Keep this list handy for doctor visits and pharmacy trips.

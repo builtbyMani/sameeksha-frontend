@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Linking } from 'react-native';
 import {
   RecordingPresets,
   requestRecordingPermissionsAsync,
@@ -18,7 +19,7 @@ import {
 import {
   buildVoiceCacheKey,
   formatVoiceProvider,
-  getVoiceCacheEntry,
+  getFreshVoiceCacheEntry,
   setVoiceCacheEntry,
   VOICE_CHIPS,
   VOICE_MAX_AUDIO_BYTES,
@@ -47,6 +48,9 @@ const INITIAL_HEALTH: VoiceHealth = {
   ttsProvider: null,
   sttAvailable: false,
   ttsAvailable: false,
+  degraded: true,
+  status: 'unknown',
+  checkedAtMs: null,
 };
 
 export function useVoiceAssistant({
@@ -63,6 +67,7 @@ export function useVoiceAssistant({
   const [providerBadge, setProviderBadge] = useState<string | null>(null);
   const [errorNote, setErrorNote] = useState<string | null>(null);
   const [health, setHealth] = useState<VoiceHealth>(INITIAL_HEALTH);
+  const [permissionBlocked, setPermissionBlocked] = useState(false);
 
   const player = useAudioPlayer(null);
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
@@ -361,7 +366,7 @@ export function useVoiceAssistant({
         labs,
       });
 
-      const cached = getVoiceCacheEntry(cacheRef.current, key);
+      const cached = getFreshVoiceCacheEntry(cacheRef.current, key);
       if (cached) {
         setAnswer(cached);
         if (cached.requiresScreenConfirm) onRequireConfirm?.();
@@ -549,6 +554,7 @@ export function useVoiceAssistant({
 
     if (myGen !== recordGenRef.current || !mountedRef.current) return;
     if (!perm.granted) {
+      setPermissionBlocked(true);
       console.warn('[mic_permission] denied', perm.status);
       setErrorNote(
         language === 'te-IN'
@@ -558,6 +564,7 @@ export function useVoiceAssistant({
       return;
     }
 
+    setPermissionBlocked(false);
     try {
       await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
       if (myGen !== recordGenRef.current || !mountedRef.current) return;
@@ -607,6 +614,14 @@ export function useVoiceAssistant({
     setPhase('idle');
   }, [cancelActiveRecording, cancelSpeech]);
 
+  const openAppSettings = useCallback(() => {
+    void Linking.openSettings().catch(() => {
+      setErrorNote(
+        'Could not open Settings automatically. Open Settings > Apps > this app > Permissions > Microphone. [mic_permission]'
+      );
+    });
+  }, []);
+
   return {
     language,
     setLanguage,
@@ -616,6 +631,8 @@ export function useVoiceAssistant({
     providerBadge,
     errorNote,
     health,
+    permissionBlocked,
+    openAppSettings,
     chips: VOICE_CHIPS[language],
     askChip,
     toggleMic,

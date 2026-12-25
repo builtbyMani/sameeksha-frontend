@@ -341,6 +341,10 @@ export function getFreshVoiceCacheEntry(
     cache.delete(key);
     return null;
   }
+  // LRU refresh: a hit moves the entry to the newest end so eviction
+  // drops genuinely stale entries first (TTL still bounds reuse).
+  cache.delete(key);
+  cache.set(key, entry);
   return { ...entry, fromCache: true };
 }
 
@@ -503,11 +507,11 @@ export function getVoiceGatePresentation(
     case 'EMERGENCY_GUARD':
       return { tone: 'urgent', label: isTe ? 'అత్యవసరం' : 'Seek urgent care' };
     case 'MAJOR_CONFLICT':
-      return { tone: 'major', label: isTe ? 'అధిక ప్రమాద హెచ్చరిక' : 'Important warning' };
+      return { tone: 'major', label: isTe ? 'అధిక ప్రమాద హెచ్చరిక' : 'Dangerous — ask doctor first' };
     case 'MODERATE_CAUTION':
       return { tone: 'caution', label: isTe ? 'జాగ్రత్త' : 'Check with doctor' };
     case 'UNASSESSED':
-      return { tone: 'caution', label: isTe ? 'తనిఖీ కాలేదు' : 'Could not verify' };
+      return { tone: 'caution', label: isTe ? 'తనిఖీ కాలేదు' : 'Could not check — ask pharmacist' };
     case 'VERIFY_REQUIRED':
       return { tone: 'caution', label: isTe ? 'ముందు నిర్ధారించండి' : 'Confirm strip first' };
     case 'TOPICAL_NOT_SYSTEMIC':
@@ -526,7 +530,7 @@ export function getVoiceGatePresentation(
       // The spoken_text/TTS flow is unchanged; only the visual assurance is
       // downgraded when provenance, backend health, or cache age is untrusted.
       return trusted
-        ? { tone: 'safe', label: isTe ? 'పెద్ద హెచ్చరిక లేదు' : 'No major conflict' }
+        ? { tone: 'safe', label: isTe ? 'పెద్ద హెచ్చరిక లేదు' : 'No problem found in checked pairs' }
         : { tone: 'caution', label: isTe ? 'తనిఖీ కాలేదు' : 'Could not verify' };
     }
     case 'NO_SCAN':
@@ -538,6 +542,6 @@ export function getVoiceGatePresentation(
       return { tone: 'caution', label: isTe ? 'డాక్టర్‌ను అడగండి' : 'Ask your doctor' };
     default:
       // Unknown gate == UNASSESSED: caution, never neutral/safe-looking.
-      return { tone: 'caution', label: isTe ? 'తనిఖీ కాలేదు' : 'Could not verify' };
+      return { tone: 'caution', label: isTe ? 'తనిఖీ కాలేదు' : 'Could not check — ask pharmacist' };
   }
 }

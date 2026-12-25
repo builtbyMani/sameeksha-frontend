@@ -44,6 +44,20 @@ export interface NormalizedProvenanceItem {
   omegaLegs?: NormalizedOmegaLeg[];
 }
 
+export interface NormalizedSubAlert {
+  /** Pair names exactly as the backend sent them, e.g. ['pantoprazole', 'clopidogrel']. */
+  pair: string[];
+  severity: 'major' | 'moderate' | 'minor' | 'unknown';
+  mechanism: string;
+  action: string | null;
+  source: string | null;
+  /** Doctor-layer only: mechanism-overlay caveat/badge/evidence/sources. */
+  overlayCaveat?: string | null;
+  overlayBadge?: string | null;
+  overlayEvidenceStrength?: string | null;
+  overlaySources?: string[];
+}
+
 export interface NormalizedCard {
   id: string;
   syndrome: string;
@@ -57,6 +71,10 @@ export interface NormalizedCard {
   salts: string[];
   provenance: NormalizedProvenanceItem[];
   sourceKind: 'grouped' | 'lab' | 'duplication';
+  /** Optional plain-language patient line from the backend (grouped_cards[].patient_line). */
+  patientLine?: string | null;
+  /** Pair-level detail for the doctor & pharmacist layer (grouped_cards[].sub_alerts). */
+  subAlerts?: NormalizedSubAlert[];
 }
 
 export interface NormalizedUnassessed {
@@ -65,11 +83,15 @@ export interface NormalizedUnassessed {
   type: string;
   banner: string;
   detail: string | null;
+  /** Doctor-layer only: how many pairs this item covers, when the backend says. */
+  pairCount?: number;
+  /** Doctor-layer only: the pairs themselves, when the backend sends them. */
+  pairs?: string[][];
 }
 
 export interface NormalizedEvaluation {
   status: string;
-  source: 'backend_engine' | 'backend_fallback' | 'offline_demo_fallback';
+  source: 'backend_engine' | 'backend_fallback' | 'offline_demo_fallback' | 'unknown';
   countsAreComputed: boolean;
   degraded: boolean;
   evidenceStatus: string;
@@ -128,6 +150,38 @@ function asNum(val: unknown): number | null {
 
 function asStr(val: unknown): string {
   return typeof val === 'string' ? scrubLadip(val) : '';
+}
+
+/**
+ * Remove duplicated sentences from mechanism/detail text. The backend
+ * sometimes repeats the same mechanism sentence (mechanism_and_source
+ * plus a provenance note, or the sentence twice in one field); the
+ * patient/doctor layers must show it once. Comparison ignores case,
+ * punctuation and extra whitespace.
+ */
+export function dedupeSentences(text: string): string {
+  const trimmed = text.replace(/\s+/g, ' ').trim();
+  if (!trimmed) return '';
+  const parts = trimmed.match(/[^.!?]+[.!?]+|[^.!?]+$/g) ?? [trimmed];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const sentence = part.trim();
+    if (!sentence) continue;
+    const key = sentence.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    out.push(sentence);
+  }
+  return out.join(' ');
+}
+
+/** True when two detail strings say the same thing (for de-duplicating layers). */
+export function isSameDetail(a: string, b: string): boolean {
+  const norm = (t: string) =>
+    dedupeSentences(t).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const na = norm(a);
+  return na.length > 0 && na === norm(b);
 }
 
 /**
@@ -322,6 +376,97 @@ function collectSaltsFromCard(raw: Record<string, unknown>): string[] {
   return Array.from(out);
 }
 
+function normalizeSubAlerts(raw: unknown): NormalizedSubAlert[] {
+  if (!Array.isArray(raw)) return [];
+  const out: NormalizedSubAlert[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const sub = entry as Record<string, unknown>;
+    let pair: string[] = [];
+    if (Array.isArray(sub.pair)) {
+      pair = sub.pair
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x) => scrubLadip(x.trim()));
+    } else if (typeof sub.pair === 'string' && sub.pair.trim()) {
+      pair = sub.pair.split(/\s*\+\s*|\s*\/\s*/).map((x) => scrubLadip(x.trim())).filter(Boolean);
+    }
+    if (pair.length === 0 && Array.isArray(sub.salts)) {
+      pair = sub.salts
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x) => scrubLadip(x.trim()));
+    }
+    // Backend mechanism_overlay is an OBJECT or null:
+    // {mechanism, patient_line, badge, sources, caveat,
+    //  evidence_strength, clinician_action} — never a string. Read
+    // .mechanism off it (a plain string is still tolerated), and fall
+    // through to sub.mechanism when the overlay is null/empty, so the
+    // doctor drawer never blanks on overlay pairs (ORS/Pan 40/Benadryl).
+    const overlayRaw = sub.mechanism_overlay;
+    const overlay =
+      overlayRaw && typeof overlayRaw === 'object'
+        ? (overlayRaw as Record<string, unknown>)
+        : null;
+    const firstMechanism = (...vals: unknown[]): string => {
+      for (const v of vals) {
+        if (typeof v === 'string' && v.trim()) return asStr(v);
+        if (v && typeof v === 'object') {
+          const inner = (v as Record<string, unknown>).mechanism;
+          if (typeof inner === 'string' && inner.trim()) return asStr(inner);
+        }
+      }
+      return '';
+    };
+    const mechanism = dedupeSentences(
+      firstMechanism(
+        overlayRaw,
+        sub.overlay_mechanism,
+        sub.mechanism_note,
+        sub.overlay_note,
+        sub.cited_mechanism,
+        sub.mechanism_and_source,
+        sub.mechanism,
+        sub.detail
+      )
+    );
+    const overlaySources: string[] = [];
+    if (overlay && Array.isArray(overlay.sources)) {
+      for (const s of overlay.sources) {
+        if (typeof s === 'string' && s.trim()) {
+          overlaySources.push(scrubLadip(s.trim()));
+        } else if (s && typeof s === 'object') {
+          const rec = s as Record<string, unknown>;
+          const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+          const url = typeof rec.url === 'string' ? rec.url.trim() : '';
+          const label = title && url ? `${title} (${url})` : title || url;
+          if (label) overlaySources.push(scrubLadip(label));
+        }
+      }
+    }
+    const sourceRaw =
+      sub.source ?? sub.provenance_type ?? sub.evidence_source ?? null;
+    out.push({
+      pair,
+      severity: asSeverity(sub.severity ?? sub.level),
+      mechanism,
+      action:
+        asStr(
+          sub.safer_alternative_or_cap ??
+            sub.safer_alternative ??
+            sub.action ??
+            overlay?.clinician_action
+        ) || null,
+      source: typeof sourceRaw === 'string' && sourceRaw.trim() ? scrubLadip(sourceRaw.trim()) : null,
+      overlayCaveat: overlay ? asStr(overlay.caveat) || null : null,
+      overlayBadge: overlay ? asStr(overlay.badge) || null : null,
+      overlayEvidenceStrength: overlay
+        ? asStr(overlay.evidence_strength) || null
+        : null,
+      overlaySources,
+    });
+  }
+  return out;
+}
+
 function normalizeCard(
   raw: Record<string, unknown>,
   sourceKind: 'grouped' | 'lab' | 'duplication',
@@ -337,8 +482,9 @@ function normalizeCard(
   const id = String(raw.id ?? defaultId);
   const title = asStr(raw.title ?? raw.headline ?? syndrome) || 'Clinical review item';
   const mechanism =
-    asStr(raw.mechanism_and_source ?? raw.mechanism ?? raw.detail) ||
-    'Review this finding with the prescribing clinician.';
+    dedupeSentences(
+      asStr(raw.mechanism_and_source ?? raw.mechanism ?? raw.detail)
+    ) || 'Review this finding with the prescribing clinician.';
   const action =
     asStr(raw.safer_alternative_or_cap ?? raw.safer_alternative ?? raw.action) ||
     'For clinician review.';
@@ -366,6 +512,11 @@ function normalizeCard(
     salts: collectSaltsFromCard(raw),
     provenance: normalizeCardProvenance(raw.provenance, regimenSalts),
     sourceKind,
+    patientLine:
+      typeof raw.patient_line === 'string' && raw.patient_line.trim()
+        ? dedupeSentences(asStr(raw.patient_line))
+        : null,
+    subAlerts: normalizeSubAlerts(raw.sub_alerts),
   };
 }
 
@@ -439,13 +590,20 @@ export function normalizeEvaluateResponse(raw: unknown): NormalizedEvaluation {
   if (regimenSaltSet.has('acetaminophen')) regimenSaltSet.add('paracetamol');
   if (regimenSaltSet.has('acetylsalicylic acid')) regimenSaltSet.add('aspirin');
 
-  const sourceStr = String(data.source ?? prov.source ?? 'backend_engine');
+  // Fail closed: a missing/unrecognised source is NEVER assumed to be the
+  // live engine. Only the three known sources keep their identity.
+  const rawSource =
+    typeof data.source === 'string' && data.source.trim()
+      ? data.source.trim()
+      : typeof prov.source === 'string' && prov.source.trim()
+      ? prov.source.trim()
+      : '';
   const source: NormalizedEvaluation['source'] =
-    sourceStr === 'offline_demo_fallback'
-      ? 'offline_demo_fallback'
-      : sourceStr === 'backend_fallback'
-      ? 'backend_fallback'
-      : 'backend_engine';
+    rawSource === 'backend_engine' ||
+    rawSource === 'backend_fallback' ||
+    rawSource === 'offline_demo_fallback'
+      ? rawSource
+      : 'unknown';
 
   // Never filter grouped_cards on new_alert_card_count or delta_status === "new_delta"
   // so Sandbox cases like Digoxin + Amiodarone (baseline_never_collapsed) always render.
@@ -469,6 +627,20 @@ export function normalizeEvaluateResponse(raw: unknown): NormalizedEvaluation {
       type: String(u.type ?? 'unassessed'),
       banner: asStr(u.banner) || 'UNASSESSED — NOT IN DATABASE (CLINICAL JUDGMENT REQUIRED)',
       detail: u.detail ? asStr(u.detail) : null,
+      pairCount:
+        asNum(u.pair_count) ??
+        (Array.isArray(u.pairs) ? u.pairs.length : undefined),
+      pairs: Array.isArray(u.pairs)
+        ? u.pairs
+            .map((pr) =>
+              Array.isArray(pr)
+                ? pr.filter((x): x is string => typeof x === 'string').map((x) => scrubLadip(x))
+                : typeof pr === 'string'
+                ? [scrubLadip(pr)]
+                : []
+            )
+            .filter((pr) => pr.length > 0)
+        : undefined,
     }));
 
   const missingLabsForCollapse = Array.isArray(prov.missing_labs_for_collapse)
@@ -491,19 +663,82 @@ export function normalizeEvaluateResponse(raw: unknown): NormalizedEvaluation {
       ? coverage.ddinter_available
       : null;
 
-  const countsAreComputed =
-    source === 'backend_engine' ? data.counts_are_computed !== false : false;
+  // Fail-closed trust gate. The legit live-engine payload always carries
+  // source=backend_engine, ddinter_available=true and
+  // evidence_status=FULL; anything missing/unrecognised (or a degraded
+  // evidence layer) makes the result degraded + UNASSESSED, never
+  // assessed-clear.
+  const rawEvidence =
+    typeof data.evidence_status === 'string'
+      ? data.evidence_status.trim().toUpperCase()
+      : '';
+  const evidenceKnown =
+    rawEvidence === 'FULL' || rawEvidence === 'DEGRADED_DDINTER_UNAVAILABLE';
+  const evidenceStatus = evidenceKnown ? rawEvidence : 'UNKNOWN';
+  const trustReasons: string[] = [];
+  if (source === 'unknown')
+    trustReasons.push('the result source is missing or unrecognised');
+  if (ddinterAvailable !== true)
+    trustReasons.push('DDInter availability was not confirmed');
+  if (!evidenceKnown)
+    trustReasons.push('the evidence status is missing or unrecognised');
+  else if (rawEvidence === 'DEGRADED_DDINTER_UNAVAILABLE')
+    trustReasons.push('the evidence layer is degraded (DDInter unavailable)');
+  const trustFailure = trustReasons.length > 0;
+
+  const rawStatus = String(data.status ?? data.overall_status ?? '')
+    .trim()
+    .toUpperCase();
+  const statusKnown =
+    rawStatus === 'ACTION_REQUIRED' ||
+    rawStatus === 'NO_NEW_ALERTS_ASSESSED' ||
+    rawStatus === 'UNASSESSED' ||
+    rawStatus === 'UNASSESSED_PRESENT';
 
   const degraded =
     Boolean(data.degraded) ||
     source !== 'backend_engine' ||
-    ddinterAvailable === false ||
-    data.evidence_status === 'DEGRADED_DDINTER_UNAVAILABLE';
+    trustFailure ||
+    !statusKnown;
+
+  // Counts are only "computed" for a trusted live-engine result that
+  // explicitly says so; never inferred from a missing flag.
+  const countsAreComputed =
+    !trustFailure &&
+    source === 'backend_engine' &&
+    data.counts_are_computed === true;
 
   const newAlertCardCount = asNum(data.new_alert_card_count);
   const baselineVisibleCardCount = asNum(data.baseline_visible_card_count);
-  const staticAlertCount =
-    source === 'backend_engine' ? asNum(data.static_alert_count) : null;
+  const staticAlertCount = countsAreComputed
+    ? asNum(data.static_alert_count)
+    : null;
+
+  const status =
+    trustFailure || !statusKnown
+      ? 'UNASSESSED'
+      : rawStatus === 'UNASSESSED_PRESENT'
+      ? 'UNASSESSED'
+      : rawStatus === 'NO_NEW_ALERTS_ASSESSED' &&
+        (degraded || unassessed.length > 0)
+      ? 'UNASSESSED'
+      : rawStatus;
+
+  const degradedWarning =
+    (data.degraded_warning ? asStr(data.degraded_warning) : null) ||
+    (degraded
+      ? `Incomplete check: ${
+          trustReasons.length
+            ? trustReasons.join('; ')
+            : source === 'offline_demo_fallback'
+            ? 'the live engine was unreachable (offline demo fallback)'
+            : source === 'backend_fallback'
+            ? 'the backend returned a degraded fallback result'
+            : !statusKnown
+            ? 'the overall status is missing or unrecognised'
+            : 'the result is marked degraded'
+        }. Absence of a warning here is not proof that a combination is safe.`
+      : null);
 
   // Drive escalation visuals from actual delta/severity/lab/duplication signals —
   // NOT raw top-level status === "ACTION_REQUIRED" (baseline returns ACTION_REQUIRED
@@ -522,18 +757,17 @@ export function normalizeEvaluateResponse(raw: unknown): NormalizedEvaluation {
   );
 
   return {
-    status: String(data.status ?? data.overall_status ?? 'UNKNOWN'),
+    status,
     source,
     countsAreComputed,
     degraded,
-    evidenceStatus: String(
-      data.evidence_status ?? (degraded ? 'DEGRADED_DDINTER_UNAVAILABLE' : 'FULL')
-    ),
-    degradedWarning: data.degraded_warning ? asStr(data.degraded_warning) : null,
+    evidenceStatus,
+    degradedWarning,
     evaluatedInMs: asNum(data.evaluated_in_ms),
     staticAlertCount,
-    staticCountsByLevel: countsByLevelRaw
-      ? {
+    staticCountsByLevel:
+      countsAreComputed && countsByLevelRaw
+        ? {
           major: asNum(countsByLevelRaw.major) ?? 0,
           moderate: asNum(countsByLevelRaw.moderate) ?? 0,
           minor: asNum(countsByLevelRaw.minor) ?? 0,
@@ -554,7 +788,7 @@ export function normalizeEvaluateResponse(raw: unknown): NormalizedEvaluation {
     ddinterAvailable,
     disclaimer:
       asStr(data.disclaimer) ||
-      'For guidance only. Always confirm medicine changes with your doctor or pharmacist.',
+      'Clinician/pharmacist decision support for a synthetic demo case only. Not a substitute for clinical judgment.',
     hasActiveEscalation,
     baselineSummary: data.baseline_summary ? asStr(data.baseline_summary) : null,
   };
@@ -582,6 +816,145 @@ export function getDisplayCards(evaluation: NormalizedEvaluation): NormalizedCar
     ...(hasGroupedLabDrift ? [] : evaluation.labAlerts),
     ...distinctDupAlerts,
   ];
+}
+
+/** Human label for an evaluation source, shared by cards / care-link / PDF. */
+export function getEvaluationSourceLabel(
+  evaluation: NormalizedEvaluation | null | undefined
+): string {
+  if (!evaluation) return 'No evaluation available (UNASSESSED)';
+  if (evaluation.source === 'backend_engine') return 'Live backend engine';
+  if (evaluation.source === 'backend_fallback')
+    return 'Backend fallback (degraded)';
+  if (evaluation.source === 'offline_demo_fallback')
+    return 'Offline demo fallback — live engine unreachable';
+  return 'Unknown source (UNASSESSED)';
+}
+
+export interface EvaluationCompleteness {
+  /**
+   * True when the check itself is incomplete: degraded, non-engine or
+   * unknown source, DDInter unconfirmed, unknown/degraded evidence,
+   * unassessed items, missing labs, UNASSESSED/unknown status, or stale.
+   * Skin-applied (topical) notices alone do not set this — they are
+   * reported separately — but they do block `isAssessedClear`.
+   */
+  isIncomplete: boolean;
+  /**
+   * True only for a complete live-engine check with no alert cards, no
+   * topical notices and no staleness. This is the ONLY state that may be
+   * shown as a green "no new conflicts" result.
+   */
+  isAssessedClear: boolean;
+  /** Every reason the result is incomplete / not assessed-clear. */
+  reasons: string[];
+}
+
+/**
+ * Single shared incomplete/assessed-clear logic for ActionCardList,
+ * care-link and the PDF export, so the three can never disagree.
+ * `reasons` is guaranteed non-empty whenever the result is incomplete or
+ * an empty result is not assessed-clear.
+ */
+export function getEvaluationCompleteness(
+  evaluation: NormalizedEvaluation | null | undefined,
+  options?: { topicalCount?: number; stale?: boolean }
+): EvaluationCompleteness {
+  const topicalCount = options?.topicalCount ?? 0;
+  const stale = Boolean(options?.stale);
+  if (!evaluation) {
+    return {
+      isIncomplete: true,
+      isAssessedClear: false,
+      reasons: ['no evaluation is available'],
+    };
+  }
+
+  const reasons: string[] = [];
+  if (stale)
+    reasons.push(
+      'this summary was exported while a re-check was loading or had failed (stale/offline)'
+    );
+  if (evaluation.source === 'unknown')
+    reasons.push('the result source is missing or unrecognised');
+  else if (evaluation.source === 'offline_demo_fallback')
+    reasons.push('the live engine was unreachable (offline demo fallback)');
+  else if (evaluation.source === 'backend_fallback')
+    reasons.push('the backend returned a degraded fallback result');
+  else if (
+    evaluation.degraded &&
+    evaluation.ddinterAvailable === true &&
+    evaluation.evidenceStatus === 'FULL'
+  )
+    reasons.push('the result is marked degraded');
+  if (
+    evaluation.source === 'backend_engine' &&
+    evaluation.ddinterAvailable !== true
+  )
+    reasons.push('DDInter availability was not confirmed');
+  if (evaluation.evidenceStatus === 'UNKNOWN')
+    reasons.push('the evidence status is missing or unrecognised');
+  else if (
+    evaluation.source === 'backend_engine' &&
+    evaluation.evidenceStatus !== 'FULL'
+  )
+    reasons.push(`the evidence status is ${evaluation.evidenceStatus}`);
+  if (evaluation.unassessed.length > 0)
+    reasons.push(
+      `${evaluation.unassessed.length} item${
+        evaluation.unassessed.length === 1 ? '' : 's'
+      } could not be checked (UNASSESSED)`
+    );
+  if (evaluation.missingLabsForCollapse.length > 0)
+    reasons.push(
+      `lab values are missing (${evaluation.missingLabsForCollapse.join(', ')})`
+    );
+  const displayCardCount = getDisplayCards(evaluation).length;
+  if (evaluation.status === 'UNASSESSED')
+    reasons.push('the overall status is UNASSESSED');
+  else if (
+    evaluation.status !== 'ACTION_REQUIRED' &&
+    evaluation.status !== 'NO_NEW_ALERTS_ASSESSED'
+  )
+    reasons.push(
+      `the overall status is ${evaluation.status || 'unknown'}`
+    );
+  else if (
+    evaluation.status === 'NO_NEW_ALERTS_ASSESSED' &&
+    displayCardCount > 0
+  )
+    reasons.push('the status says no new alerts but alert cards are present');
+  else if (evaluation.status === 'ACTION_REQUIRED' && displayCardCount === 0)
+    reasons.push(
+      'the overall status is ACTION_REQUIRED but no alert cards were shown'
+    );
+
+  const isIncomplete = reasons.length > 0;
+
+  if (topicalCount > 0)
+    reasons.push(
+      `${topicalCount} skin-applied item${
+        topicalCount === 1 ? '' : 's'
+      } ${topicalCount === 1 ? 'was' : 'were'} not checked for systemic interactions (UNASSESSED)`
+    );
+
+  const isAssessedClear =
+    !isIncomplete &&
+    topicalCount === 0 &&
+    !stale &&
+    displayCardCount === 0 &&
+    evaluation.status === 'NO_NEW_ALERTS_ASSESSED' &&
+    evaluation.source === 'backend_engine' &&
+    !evaluation.degraded &&
+    evaluation.ddinterAvailable === true &&
+    evaluation.evidenceStatus === 'FULL' &&
+    evaluation.unassessed.length === 0 &&
+    evaluation.missingLabsForCollapse.length === 0;
+
+  if (!isAssessedClear && displayCardCount === 0 && reasons.length === 0)
+    reasons.push('this check did not return an assessed-clear result');
+
+  return { isIncomplete, isAssessedClear, reasons };
 }
 
 /**

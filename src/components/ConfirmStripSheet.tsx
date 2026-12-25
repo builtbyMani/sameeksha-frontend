@@ -23,7 +23,11 @@ interface Props {
   visible: boolean;
   result: ScanStripResult | null;
   confirming: boolean;
+  /** Inline confirm re-POST failure; prior candidates + selection are preserved. */
+  confirmError?: string | null;
   onClose: () => void;
+  /** Called when closing while a confirm request is in flight, to abort it. */
+  onCancelConfirm?: () => void;
   onConfirmBrands: (brands: string[]) => void;
 }
 
@@ -47,7 +51,9 @@ export function ConfirmStripSheet({
   visible,
   result,
   confirming,
+  confirmError,
   onClose,
+  onCancelConfirm,
   onConfirmBrands,
 }: Props) {
   const [selectedBrand, setSelectedBrand] = useState<string | null>(null);
@@ -117,7 +123,7 @@ export function ConfirmStripSheet({
       visible={visible}
       transparent
       animationType="slide"
-      onRequestClose={onClose}
+      onRequestClose={confirming && onCancelConfirm ? onCancelConfirm : onClose}
     >
       <View style={styles.backdrop}>
         <View style={styles.sheet}>
@@ -135,6 +141,18 @@ export function ConfirmStripSheet({
           </View>
 
           <ScrollView contentContainerStyle={styles.body}>
+            {confirmError ? (
+              <View style={styles.errorBox} accessibilityRole="alert">
+                <AlertTriangle size={20} color={colors.dangerInk} />
+                <View style={{ flex: 1, gap: 4 }}>
+                  <Text style={styles.errorTitle}>Could not finish the check</Text>
+                  <Text style={styles.errorText}>{confirmError}</Text>
+                  <Text style={styles.errorText}>
+                    Nothing was added yet. Your selection below is kept — please try again.
+                  </Text>
+                </View>
+              </View>
+            ) : null}
             {isHttpError && result?.error ? (
               <View style={styles.errorBox} accessibilityRole="alert">
                 <AlertTriangle size={20} color={colors.dangerInk} />

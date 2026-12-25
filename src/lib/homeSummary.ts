@@ -3,6 +3,7 @@ import {
   getEvaluationCompleteness,
   type NormalizedEvaluation,
 } from './apiAdapter';
+import { buildPatientView } from './patientView';
 
 /**
  * Calm one-card status summary for the Home result section.
@@ -22,7 +23,7 @@ export type HomeSummaryTone = 'clear' | 'major' | 'caution' | 'unassessed';
 export interface HomeStatusSummary {
   tone: HomeSummaryTone;
   headline: string;
-  /** Calm one-line segments, e.g. "5 graded alerts • 8 unknown-severity pairs UNASSESSED …". */
+  /** Patient-simple segments: one plain line, plus a plain gaps line when needed. No counts, no technical words. */
   segments: string[];
   /** Single degraded/offline line, present only when truly degraded. */
   degradedLine: string | null;
@@ -98,84 +99,29 @@ export function buildHomeStatusSummary(
     evaluation.ddinterAvailable !== true ||
     evaluation.evidenceStatus !== 'FULL';
 
+  // Patient-simple layer: headline + one plain line (+ plain gaps line).
+  // Counts / unknown / coverage detail move to the doctor layer
+  // (buildPatientView().doctor); segments never carry technical words.
+  const patient = buildPatientView(evaluation, { topicalCount });
   const degradedLine = !isTrulyDegraded
     ? null
     : evaluation.source === 'offline_demo_fallback'
-    ? 'Offline — live engine unreachable, so this check is incomplete and UNASSESSED for many combinations. Absence of a warning is not proof of safety.'
-    : evaluation.source === 'backend_fallback'
-    ? 'Degraded result from the backend — this check may be incomplete. Absence of a warning is not proof of safety.'
-    : evaluation.source === 'unknown'
-    ? 'Result source unknown — treat this check as UNASSESSED. Absence of a warning is not proof of safety.'
-    : 'Degraded check — part of the evidence layer could not run, so absence of a warning is not proof of safety.';
-
-  const hasUnassessed =
-    unknownSeverityPairCount > 0 ||
-    otherUnassessedCount > 0 ||
-    unknownSeverityCardCount > 0 ||
-    topicalCount > 0;
+    ? 'We could not reach the checking service, so this check is not complete. Please ask your pharmacist.'
+    : 'This check is not complete. Please ask your pharmacist.';
   const isAssessedClear = completeness.isAssessedClear && !isTrulyDegraded;
 
-  const tone: HomeSummaryTone = isAssessedClear
-    ? 'clear'
-    : majorCount > 0
-    ? 'major'
-    : gradedCount > 0 || missingLabCount > 0
-    ? 'caution'
-    : 'unassessed';
+  const tone: HomeSummaryTone =
+    patient.state === 'no_problem'
+      ? 'clear'
+      : patient.state === 'dangerous'
+      ? 'major'
+      : patient.state === 'check'
+      ? 'caution'
+      : 'unassessed';
 
-  const headline = isAssessedClear
-    ? 'No new conflicts found in this check'
-    : gradedCount > 0
-    ? `${gradedCount} graded ${plural(gradedCount, 'alert')} to review`
-    : unknownSeverityCardCount > 0
-    ? `${unknownSeverityCardCount} ${plural(
-        unknownSeverityCardCount,
-        'alert'
-      )} with unknown severity — UNASSESSED`
-    : hasUnassessed || isTrulyDegraded || completeness.isIncomplete
-    ? 'No graded alerts shown — check incomplete (UNASSESSED)'
-    : 'Check complete';
-
-  const segments: string[] = [];
-  if (majorCount > 0)
-    segments.push(`${majorCount} important ${plural(majorCount, 'warning')}`);
-  if (moderateCount > 0)
-    segments.push(`${moderateCount} check-with-doctor`);
-  if (minorCount > 0) segments.push(`${minorCount} minor`);
-  if (unknownSeverityCardCount > 0 && gradedCount > 0)
-    segments.push(
-      `${unknownSeverityCardCount} unknown-severity ${plural(
-        unknownSeverityCardCount,
-        'alert'
-      )} — UNASSESSED`
-    );
-  if (unknownSeverityPairCount > 0)
-    segments.push(
-      `${unknownSeverityPairCount} unknown-severity ${plural(
-        unknownSeverityPairCount,
-        'pair'
-      )} UNASSESSED — need clinical judgment`
-    );
-  if (otherUnassessedCount > 0)
-    segments.push(
-      `${otherUnassessedCount} ${plural(
-        otherUnassessedCount,
-        'item'
-      )} could not be checked (UNASSESSED)`
-    );
-  if (topicalCount > 0)
-    segments.push(
-      `${topicalCount} skin-applied ${plural(
-        topicalCount,
-        'item'
-      )} UNASSESSED for tablet interactions`
-    );
-  if (missingLabCount > 0)
-    segments.push(
-      `lab values missing (${evaluation.missingLabsForCollapse.join(', ')})`
-    );
-  if (isAssessedClear)
-    segments.push('live engine assessed this list — not a guarantee of safety');
+  const headline = `${patient.emoji} ${patient.headline}`;
+  const segments: string[] = [patient.patientLine];
+  if (patient.gapsLine) segments.push(patient.gapsLine);
 
   const newGraded = cards.filter(
     (c) =>

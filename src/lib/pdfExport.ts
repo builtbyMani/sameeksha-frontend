@@ -1,13 +1,29 @@
-import { Alert } from 'react-native';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
+import { File } from 'expo-file-system';
+import { runPdfExport, type PdfExportOutcome } from './pdfExportLogic';
 import { RAMESH_BASELINE_MEDS, RAMESH_PATIENT } from '../data/ramesh';
-import { getDisplayCards, type NormalizedCard, type NormalizedEvaluation } from './apiAdapter';
+import {
+  dedupeSentences,
+  getDisplayCards,
+  type NormalizedCard,
+  type NormalizedEvaluation,
+} from './apiAdapter';
+import { buildPatientView } from './patientView';
 import { scrubLadip } from './scrub';
 
 export interface PdfTopicalNotice {
   brand: string;
   note?: string;
+}
+
+export interface ReconciliationPdfParams {
+  addedStrips: string[];
+  topicalNotices?: PdfTopicalNotice[];
+  egfr: number;
+  potassium: number;
+  evaluation: NormalizedEvaluation | null;
+  stale?: boolean;
 }
 
 function esc(value: string): string {
@@ -25,7 +41,14 @@ function renderCardBlock(card: NormalizedCard): string {
         <span class="sev">${esc(card.severity.toUpperCase())}</span>
         <strong>${esc(card.title)}</strong>
       </div>
-      <p>${esc(card.mechanism)}</p>
+      ${(card.subAlerts ?? [])
+        .filter((sub) => sub.pair.length > 0)
+        .map(
+          (sub) =>
+            `<p><strong>${esc(sub.pair.join(' + '))}</strong> (${esc(sub.severity)})${sub.mechanism ? `: ${esc(dedupeSentences(sub.mechanism))}` : ''}</p>`
+        )
+        .join('')}
+      <p>${esc(dedupeSentences(card.mechanism))}</p>
       <p><strong>Next step:</strong> ${esc(card.action)}</p>
       ${card.labToOrder ? `<p><strong>Suggested test:</strong> ${esc(card.labToOrder)}</p>` : ''}
     </div>
@@ -41,25 +64,34 @@ function formatBannerText(banner: string): string {
   return cleaned;
 }
 
-export function buildReconciliationHtml(params: {
-  addedStrips: string[];
-  topicalNotices?: PdfTopicalNotice[];
-  egfr: number;
-  potassium: number;
-  evaluation: NormalizedEvaluation | null;
-}): string {
-  const { addedStrips, topicalNotices = [], egfr, potassium, evaluation } = params;
+export function buildReconciliationHtml(params: ReconciliationPdfParams): string {
+  const { addedStrips, topicalNotices = [], egfr, potassium, evaluation, stale } = params;
   const allCards = evaluation ? getDisplayCards(evaluation) : [];
   const missingLabs = evaluation?.missingLabsForCollapse || [];
+  const patientView = evaluation
+    ? buildPatientView(evaluation, { topicalCount: topicalNotices.length })
+    : null;
   const emptyLine =
-    missingLabs.length > 0
+    patientView?.state === 'no_problem'
+      ? 'No problem found in the pairs we could check. Still confirm any new medicine with your doctor or pharmacist.'
+      : missingLabs.length > 0
       ? `Some lab values are missing (${esc(missingLabs.join(', '))}). Please ask your doctor to review.`
-      : evaluation?.degraded || evaluation?.source !== 'backend_engine'
-      ? 'Basic offline check only. Please reconnect or review with your doctor or pharmacist.'
-      : 'No new conflicts found alongside regular medicines.';
+      : 'Could not check fully — please ask your doctor or pharmacist. This is not an all-clear.';
   const unassessed = (evaluation?.unassessed || []).filter(
     (u) => u.type !== 'topical_not_systemic'
   );
+  // A doctor reading only the PDF must be able to tell the check was
+  // degraded/incomplete — stamp it even when no evalError/stale flag is set.
+  const degradedStamp =
+    evaluation &&
+    (evaluation.degraded ||
+      evaluation.degradedWarning ||
+      evaluation.source !== 'backend_engine')
+      ? `<div class="disc"><strong>INCOMPLETE / DEGRADED CHECK</strong> — ${esc(
+          evaluation.degradedWarning ||
+            'the live checker did not complete a full check for this summary.'
+        )} (Source: ${esc(evaluation.source)}.) Absence of a warning below is not proof that a combination is safe — please review with your doctor or pharmacist.</div>`
+      : '';
   const dateStr = new Date().toISOString().slice(0, 10);
 
   return `<!DOCTYPE html>
@@ -83,11 +115,21 @@ export function buildReconciliationHtml(params: {
 </style>
 </head>
 <body>
-  <h1>Sanjeevani — Medicine Check Summary</h1>
+  <h1>Sameeksha — Medicine Check Summary</h1>
   <div class="sub">
     Date: ${esc(dateStr)} · Patient: ${esc(RAMESH_PATIENT.displayName)} (${esc(RAMESH_PATIENT.ageLabel)})<br/>
     Kidney test (eGFR): ${egfr} · Potassium: ${potassium}
   </div>
+
+  ${stale ? '<div class="disc"><strong>STALE/OFFLINE</strong> — exported while a re-check had failed; findings may not match the current list.</div>' : ''}
+
+  ${degradedStamp}
+
+  ${
+    patientView
+      ? `<div class="disc"><strong>${esc(patientView.emoji)} ${esc(patientView.headline)}</strong><br/>${esc(patientView.patientLine)}${patientView.gapsLine ? `<br/>${esc(patientView.gapsLine)}` : ''}</div>`
+      : ''
+  }
 
   <h2>Regular Medicines (${RAMESH_BASELINE_MEDS.length})</h2>
   <table>
@@ -138,26 +180,33 @@ export function buildReconciliationHtml(params: {
 </html>`;
 }
 
-export async function exportReconciliationPdf(params: {
-  addedStrips: string[];
-  topicalNotices?: PdfTopicalNotice[];
-  egfr: number;
-  potassium: number;
-  evaluation: NormalizedEvaluation | null;
-}): Promise<void> {
+/**
+ * Builds the PDF, verifies the file, and opens the share sheet. Any native
+ * stall/rejection is bounded by timeout and falls back to the native print
+ * dialog (Save as PDF); only total failure throws, with a readable message.
+ * Never a silent no-op.
+ */
+export async function exportReconciliationPdf(
+  params: ReconciliationPdfParams
+): Promise<PdfExportOutcome> {
   const html = buildReconciliationHtml(params);
-  const { uri } = await Print.printToFileAsync({ html });
-  const canShare = await Sharing.isAvailableAsync();
-  if (!canShare) {
-    Alert.alert(
-      'Sharing unavailable',
-      'Your device cannot open the share sheet for this PDF right now.'
-    );
-    return;
-  }
-  await Sharing.shareAsync(uri, {
-    mimeType: 'application/pdf',
-    dialogTitle: 'Share Medicine Check Summary (PDF)',
-    UTI: 'com.adobe.pdf',
+  return runPdfExport(html, {
+    printToFile: (h) => Print.printToFileAsync({ html: h }),
+    verifyFile: (uri) => {
+      try {
+        const file = new File(uri);
+        return file.exists && (file.size ?? 0) > 0;
+      } catch {
+        return false;
+      }
+    },
+    isShareAvailable: () => Sharing.isAvailableAsync(),
+    shareFile: (uri) =>
+      Sharing.shareAsync(uri, {
+        mimeType: 'application/pdf',
+        dialogTitle: 'Save summary as PDF',
+        UTI: 'com.adobe.pdf',
+      }),
+    printHtml: (h) => Print.printAsync({ html: h }),
   });
 }
