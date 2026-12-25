@@ -28,7 +28,7 @@ import {
   buildVoiceCacheKey,
   buildVoiceQueryPayload,
   formatVoiceProvider,
-  getVoiceCacheEntry,
+  getFreshVoiceCacheEntry,
   getVoiceGatePresentation,
   normalizeVoiceHealth,
   normalizeVoiceQueryResponse,
@@ -554,7 +554,7 @@ describe('Voice logic & safety gates', () => {
     for (let i = 0; i < VOICE_CACHE_CAP; i++) {
       setVoiceCacheEntry(lru, `e${i}`, normalizeVoiceQueryResponse({ spoken_text: `${i}` }, 'en-IN'));
     }
-    assert.equal(getVoiceCacheEntry(lru, 'e0')?.spokenText, '0');
+    assert.equal(getFreshVoiceCacheEntry(lru, 'e0')?.spokenText, '0');
     setVoiceCacheEntry(lru, 'eNew', normalizeVoiceQueryResponse({ spoken_text: 'new' }, 'en-IN'));
     assert.equal(lru.has('e0'), true);
     assert.equal(lru.has('e1'), false);
