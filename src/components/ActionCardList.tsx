@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Pressable,
   StyleSheet,
@@ -15,14 +15,16 @@ import {
   HelpCircle,
   X,
 } from 'lucide-react-native';
-import { DEFAULT_BASELINE_NOTES } from '../data/ramesh';
 import {
   getDisplayCards,
+  getEvaluationCompleteness,
+  getEvaluationSourceLabel,
   type NormalizedCard,
   type NormalizedEvaluation,
 } from '../lib/apiAdapter';
+import { buildHomeStatusSummary } from '../lib/homeSummary';
 import type { TopicalNotice } from '../state/AppContext';
-import { colors, fonts, layout, radii, spacing } from '../theme/tokens';
+import { colors, fonts, radii, spacing } from '../theme/tokens';
 
 interface CardProps {
   card: NormalizedCard;
@@ -32,32 +34,36 @@ function SeverityCard({ card }: CardProps) {
   const [open, setOpen] = useState(false);
   const isMajor = card.severity === 'major';
   const isMod = card.severity === 'moderate';
+  const isUnknown = card.severity === 'unknown';
 
   const bg = isMajor
     ? colors.dangerBg
-    : isMod
+    : isMod || isUnknown
     ? colors.warningBg
     : colors.surfaceSubtle;
   const border = isMajor
     ? colors.dangerBorder
-    : isMod
+    : isMod || isUnknown
     ? colors.warningBorder
     : colors.border;
   const badgeColor = isMajor
     ? colors.dangerInk
-    : isMod
+    : isMod || isUnknown
     ? colors.warningInk
     : colors.inkSecondary;
   const badgeLabel = isMajor
     ? 'Important warning'
     : isMod
     ? 'Check with doctor'
-    : 'Good to know';
-  const Icon = isMajor ? AlertCircle : AlertTriangle;
+    : isUnknown
+    ? 'Severity unknown — could not check'
+    : 'Minor — for awareness';
+  const Icon = isMajor ? AlertCircle : isUnknown ? HelpCircle : AlertTriangle;
 
   return (
     <View
-      accessibilityRole={isMajor ? 'alert' : undefined}
+      accessibilityRole={isMajor || isUnknown ? 'alert' : undefined}
+      accessibilityLabel={`${badgeLabel}: ${card.title}`}
       style={[
         styles.actionCard,
         { backgroundColor: bg, borderColor: border },
@@ -86,6 +92,7 @@ function SeverityCard({ card }: CardProps) {
       <Pressable
         onPress={() => setOpen((v) => !v)}
         accessibilityRole="button"
+        accessibilityLabel={`${open ? 'Hide' : 'Show'} doctor and pharmacist details for ${card.title}`}
         accessibilityState={{ expanded: open }}
         style={styles.provToggle}
         hitSlop={6}
@@ -122,12 +129,27 @@ function SeverityCard({ card }: CardProps) {
                   ? p.omegaLegs.map((leg) => (
                       <View key={leg.legId} style={styles.omegaRow}>
                         <Text style={styles.omegaTitle}>
-                          {leg.omegaSignal ? 'Safety report signal' : 'No strong signal'} · {leg.eventPt}
+                          {leg.omegaSignal
+                            ? 'FAERS disproportionality signal'
+                            : 'FAERS disproportionality non-signal'}{' '}
+                          · {leg.eventPt}
                         </Text>
                         <Text style={styles.omegaMeta}>
                           {leg.legId}
                           {leg.omega != null ? ` · Ω ${leg.omega.toFixed(2)}` : ''}
                           {leg.omega025 != null ? ` · Ω025 ${leg.omega025.toFixed(2)}` : ''}
+                          {leg.classProxyInvolved ? ' · class proxy involved' : ''}
+                        </Text>
+                        {leg.interpretation ? (
+                          <Text style={styles.provDetail}>{leg.interpretation}</Text>
+                        ) : null}
+                        {leg.context ? (
+                          <Text style={styles.provDetail}>{leg.context}</Text>
+                        ) : null}
+                        <Text style={styles.provDetail}>
+                          Omega is a FAERS reporting-disproportionality measure only. A signal
+                          is not proof of cause or risk, and a non-signal is not proof of
+                          safety.
                         </Text>
                       </View>
                     ))
@@ -147,6 +169,230 @@ interface Props {
   onDismissTopical?: (brand: string) => void;
   showBaselineEmpty?: boolean;
   egfr?: number;
+  /**
+   * 'detailed' (default, Compare tab): every banner/card stacked.
+   * 'summary' (Home): one calm status card; graded cards, UNASSESSED
+   * items and topical notices live behind one expand toggle. Safety
+   * states are summarised, never hidden or re-graded — unknown stays
+   * UNASSESSED and only an assessed-clear check may look green.
+   */
+  presentation?: 'detailed' | 'summary';
+}
+
+function SummaryActionCardList({
+  evaluation,
+  topicalNotices,
+  onDismissTopical,
+  egfr,
+}: {
+  evaluation: NormalizedEvaluation;
+  topicalNotices: TopicalNotice[];
+  onDismissTopical?: (brand: string) => void;
+  egfr: number;
+}) {
+  const summary = buildHomeStatusSummary(evaluation, topicalNotices.length);
+  const cardsToShow = getDisplayCards(evaluation);
+  const hasGroupedLabDrift = evaluation.groupedCards.some(
+    (c) => c.syndrome === 'lab_drift'
+  );
+  const [open, setOpen] = useState(false);
+  const autoExpandedSigRef = useRef('');
+
+  // A newly added medicine (or lab drift) raising graded alerts is the
+  // moment the details matter: expand once per new-alert signature.
+  // Baseline/unknown-only results stay calmly collapsed, and a manual
+  // collapse is never overridden for the same signature.
+  useEffect(() => {
+    if (!summary.hasNewGradedAlerts) {
+      autoExpandedSigRef.current = '';
+      return;
+    }
+    if (autoExpandedSigRef.current !== summary.newGradedSignature) {
+      autoExpandedSigRef.current = summary.newGradedSignature;
+      setOpen(true);
+    }
+  }, [summary.hasNewGradedAlerts, summary.newGradedSignature]);
+
+  const toneStyle =
+    summary.tone === 'clear'
+      ? { bg: colors.pastelMint, border: colors.pastelMintBorder, ink: colors.safeInk, Icon: CheckCircle2 }
+      : summary.tone === 'major'
+      ? { bg: colors.dangerBg, border: colors.dangerBorder, ink: colors.dangerInk, Icon: AlertCircle }
+      : summary.tone === 'caution'
+      ? { bg: colors.warningBg, border: colors.warningBorder, ink: colors.warningInk, Icon: AlertTriangle }
+      : { bg: colors.pastelSand, border: colors.unassessedBorder, ink: colors.unassessedInk, Icon: HelpCircle };
+  const ToneIcon = toneStyle.Icon;
+  const segmentLine = summary.segments.join(' • ');
+
+  return (
+    <View style={styles.list}>
+      <View
+        accessibilityRole={
+          summary.tone === 'major' || summary.isTrulyDegraded
+            ? 'alert'
+            : 'summary'
+        }
+        accessibilityLabel={[
+          summary.headline,
+          segmentLine,
+          summary.degradedLine ?? '',
+        ]
+          .filter(Boolean)
+          .join('. ')}
+        style={[
+          styles.summaryCard,
+          { backgroundColor: toneStyle.bg, borderColor: toneStyle.border },
+        ]}
+      >
+        <View style={styles.safeHeader}>
+          <ToneIcon size={22} strokeWidth={1.9} color={toneStyle.ink} />
+          <Text style={[styles.summaryTitle, { color: toneStyle.ink }]}>
+            {summary.headline}
+          </Text>
+        </View>
+        {segmentLine ? (
+          <Text style={styles.summarySegments}>{segmentLine}</Text>
+        ) : null}
+        {summary.isAssessedClear ? (
+          <Text style={styles.safeBody}>
+            Assessed at kidney reading {egfr} mL/min/1.73m². Always confirm any
+            new medicine with your doctor or pharmacist.
+          </Text>
+        ) : null}
+        {summary.degradedLine ? (
+          <Text style={styles.summaryDegraded}>{summary.degradedLine}</Text>
+        ) : null}
+
+        {summary.detailCount > 0 ? (
+          <Pressable
+            onPress={() => setOpen((v) => !v)}
+            accessibilityRole="button"
+            accessibilityLabel={`${
+              open ? 'Hide' : 'Show'
+            } result details: ${summary.detailCount} item${
+              summary.detailCount === 1 ? '' : 's'
+            }`}
+            accessibilityState={{ expanded: open }}
+            style={styles.summaryToggle}
+            hitSlop={6}
+          >
+            {open ? (
+              <ChevronDown size={17} strokeWidth={1.85} color={colors.inkSecondary} />
+            ) : (
+              <ChevronRight size={17} strokeWidth={1.85} color={colors.inkSecondary} />
+            )}
+            <Text style={styles.summaryToggleText}>
+              {open
+                ? 'Hide details'
+                : `Show details (${summary.detailCount})`}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {open ? (
+        <>
+          {evaluation.missingLabsForCollapse.length > 0 ? (
+            <View style={styles.detailBox}>
+              <Text style={styles.detailHeading}>More lab details needed</Text>
+              <Text style={styles.detailBody}>
+                Missing: {evaluation.missingLabsForCollapse.join(', ')}. Please
+                review with your doctor.
+              </Text>
+              {evaluation.labGateReasons.map((r) => (
+                <Text key={r} style={styles.detailBody}>
+                  {r}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+
+          {cardsToShow.map((card) => (
+            <SeverityCard key={card.id} card={card} />
+          ))}
+
+          {evaluation.labAlerts.length > 1 && hasGroupedLabDrift ? (
+            <View style={styles.subFindingsBox}>
+              <Text style={styles.subFindingsHeading}>
+                All {evaluation.labAlerts.length} things to review with your
+                doctor
+              </Text>
+              {evaluation.labAlerts.map((la) => (
+                <Text key={la.id} style={styles.subFindingLine}>
+                  • {la.title}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+
+          {evaluation.unassessed.length > 0 ? (
+            <View style={styles.detailBox}>
+              <Text style={styles.detailHeading}>
+                UNASSESSED — could not check
+              </Text>
+              {evaluation.unassessed.map((u, idx) => (
+                <Text key={`${u.input}-${idx}`} style={styles.detailBody}>
+                  • {u.input}
+                  {u.detail ? ` — ${u.detail}` : ''}
+                </Text>
+              ))}
+              <Text style={styles.detailBody}>
+                Unknown is not safe: please ask your doctor or pharmacist
+                before taking anything listed here.
+              </Text>
+            </View>
+          ) : null}
+
+          {topicalNotices.map((notice) => (
+            <View key={notice.brand} style={styles.detailBox}>
+              <View style={styles.topicalHeader}>
+                <View style={styles.topicalTitleRow}>
+                  <Droplets size={18} strokeWidth={1.85} color={colors.topicalInk} />
+                  <Text style={styles.detailHeading}>
+                    {notice.brand} — applied on skin
+                  </Text>
+                </View>
+                {onDismissTopical ? (
+                  <Pressable
+                    onPress={() => onDismissTopical(notice.brand)}
+                    hitSlop={12}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Remove ${notice.brand}`}
+                    style={styles.dismissBtn}
+                  >
+                    <X size={18} strokeWidth={1.75} color={colors.topicalInk} />
+                  </Pressable>
+                ) : null}
+              </View>
+              <Text style={styles.detailBody}>
+                UNASSESSED for tablet interactions: creams and gels are not
+                swallowed like tablets, so they were not checked against
+                regular medicines.
+                {notice.note ? ` ${notice.note}` : ''}
+                {notice.saltsText ? ` Salts: ${notice.saltsText}.` : ''}
+              </Text>
+            </View>
+          ))}
+
+          <View style={styles.sourceLine}>
+            <Text style={styles.sourceText}>
+              Source: {getEvaluationSourceLabel(evaluation)} · Status:{' '}
+              {evaluation.status}
+              {evaluation.evidenceStatus
+                ? ` · Evidence: ${evaluation.evidenceStatus}`
+                : ''}
+            </Text>
+            {evaluation.baselineSummary ? (
+              <Text style={styles.sourceText}>{evaluation.baselineSummary}</Text>
+            ) : null}
+            {evaluation.disclaimer ? (
+              <Text style={styles.sourceText}>{evaluation.disclaimer}</Text>
+            ) : null}
+          </View>
+        </>
+      ) : null}
+    </View>
+  );
 }
 
 export function ActionCardList({
@@ -155,37 +401,73 @@ export function ActionCardList({
   onDismissTopical,
   showBaselineEmpty = true,
   egfr = 62,
+  presentation = 'detailed',
 }: Props) {
-  const [notesOpen, setNotesOpen] = useState(false);
-
+  if (presentation === 'summary') {
+    return (
+      <SummaryActionCardList
+        evaluation={evaluation}
+        topicalNotices={topicalNotices}
+        onDismissTopical={onDismissTopical}
+        egfr={egfr}
+      />
+    );
+  }
   const cardsToShow = getDisplayCards(evaluation);
   const hasGroupedLabDrift = evaluation.groupedCards.some((c) => c.syndrome === 'lab_drift');
   const hasMissingLabs = evaluation.missingLabsForCollapse.length > 0;
-  const isOfflineOrDegraded = evaluation.degraded || evaluation.source !== 'backend_engine';
-  const realUnassessed = evaluation.unassessed.filter(
-    (u) => u.type !== 'offline_fallback' && u.type !== 'topical_not_systemic'
-  );
-  const hasUnassessedMedicines = realUnassessed.length > 0;
-  const topicalUnassessed = evaluation.unassessed.filter((u) => u.type === 'topical_not_systemic');
-  const showLimitedBanner = isOfflineOrDegraded;
-  const visibleUnassessed = evaluation.unassessed.filter(
-    (u) => u.type !== 'offline_fallback' && u.type !== 'topical_not_systemic'
-  );
+  const hasUnassessed = evaluation.unassessed.length > 0;
+  const isOffline = evaluation.source === 'offline_demo_fallback';
+  // Shared fail-closed logic (also used by care-link + PDF): topical
+  // notices block the green card even when the systemic check is complete.
+  const completeness = getEvaluationCompleteness(evaluation, {
+    topicalCount: topicalNotices.length,
+  });
+  const isIncomplete = completeness.isIncomplete;
+  const isAssessedClear = completeness.isAssessedClear;
+  const incompleteReasons =
+    completeness.reasons.length > 0
+      ? completeness.reasons
+      : ['this check did not return an assessed-clear result'];
 
   return (
     <View style={styles.list}>
-      {showLimitedBanner ? (
-        <View style={styles.infoWarnCard} accessibilityRole="alert">
-          <AlertTriangle size={20} strokeWidth={1.85} color={colors.warningInk} />
-          <View style={{ flex: 1, gap: 4 }}>
-            <Text style={styles.infoWarnTitle}>Limited offline check</Text>
-            <Text style={styles.infoWarnBody}>
-              We couldn&apos;t reach the full medicine checker right now, so only basic safety
-              checks are shown. Please reconnect or ask your pharmacist to confirm.
+      {isIncomplete ? (
+        <View style={styles.degradedBanner} accessibilityRole="alert">
+          <View style={styles.bannerHead}>
+            <AlertTriangle size={20} strokeWidth={1.85} color={colors.warningInk} />
+            <Text style={styles.bannerTitle}>
+              {isOffline
+                ? 'Offline demo fallback — UNASSESSED'
+                : evaluation.source === 'unknown'
+                ? 'Unknown result source — UNASSESSED'
+                : hasUnassessed
+                ? 'Incomplete check — some items UNASSESSED'
+                : 'Degraded result — check may be incomplete'}
             </Text>
           </View>
+          <Text style={styles.bannerBody}>
+            {evaluation.degradedWarning ||
+              'Part of this check could not run, so absence of a warning here is not proof that a combination is safe.'}
+          </Text>
+          <Text style={styles.bannerMeta}>
+            Source: {getEvaluationSourceLabel(evaluation)} · Status: {evaluation.status}
+            {evaluation.evidenceStatus ? ` · Evidence: ${evaluation.evidenceStatus}` : ''}
+          </Text>
+          {evaluation.disclaimer ? (
+            <Text style={styles.bannerBody}>{evaluation.disclaimer}</Text>
+          ) : null}
         </View>
-      ) : null}
+      ) : (
+        <View style={styles.sourceLine}>
+          <Text style={styles.sourceText}>
+            Source: {getEvaluationSourceLabel(evaluation)} · Status: {evaluation.status}
+          </Text>
+          {evaluation.disclaimer ? (
+            <Text style={styles.sourceText}>{evaluation.disclaimer}</Text>
+          ) : null}
+        </View>
+      )}
 
       {hasMissingLabs ? (
         <View style={styles.infoWarnCard} accessibilityRole="alert">
@@ -195,6 +477,11 @@ export function ActionCardList({
             <Text style={styles.infoWarnBody}>
               Missing: {evaluation.missingLabsForCollapse.join(', ')}. Please review with your doctor.
             </Text>
+            {evaluation.labGateReasons.map((r) => (
+              <Text key={r} style={styles.infoWarnBody}>
+                {r}
+              </Text>
+            ))}
           </View>
         </View>
       ) : null}
@@ -219,63 +506,53 @@ export function ActionCardList({
             ) : null}
           </View>
           <Text style={styles.topicalBody}>
-            Creams and gels are not swallowed like tablets, so they are kept separate. Ask your
-            pharmacist if you are unsure about using it alongside regular medicines.
+            UNASSESSED for systemic interactions: creams and gels are not swallowed like
+            tablets, so they are kept separate and were not checked against regular
+            medicines. Ask your pharmacist if you are unsure about using it alongside
+            regular medicines.
           </Text>
+          {notice.note ? <Text style={styles.topicalBody}>{notice.note}</Text> : null}
+          {notice.saltsText ? (
+            <Text style={styles.topicalBody}>Salts: {notice.saltsText}</Text>
+          ) : null}
+          {notice.sourceLabel ? (
+            <Text style={styles.topicalBody}>{notice.sourceLabel}</Text>
+          ) : null}
         </View>
       ))}
 
       {cardsToShow.length === 0 && showBaselineEmpty ? (
-        hasMissingLabs ? null : hasUnassessedMedicines || isOfflineOrDegraded ? (
-          <View style={styles.limitedEmptyCard}>
-            <View style={styles.safeHeader}>
-              <AlertTriangle size={21} strokeWidth={2} color={colors.warningInk} />
-              <Text style={styles.limitedEmptyTitle}>
-                {hasUnassessedMedicines
-                  ? 'Ask a pharmacist about checked medicines'
-                  : 'Basic offline check complete'}
-              </Text>
-            </View>
-            <Text style={styles.safeBody}>
-              {hasUnassessedMedicines
-                ? 'One or more medicines could not be checked automatically. Please show them to your doctor or pharmacist before taking them.'
-                : `No basic conflicts stood out at kidney reading ${egfr}, but the full database could not be checked offline. Always confirm with your doctor or pharmacist.`}
-            </Text>
-          </View>
-        ) : (
-          <View style={styles.safeCard}>
+        isAssessedClear ? (
+          <View style={styles.safeCard} accessibilityRole="summary" accessibilityLabel="No new conflicts found in this assessed check. This is not a guarantee of safety.">
             <View style={styles.safeHeader}>
               <CheckCircle2 size={22} strokeWidth={2} color={colors.safeInk} />
-              <Text style={styles.safeTitle}>No new conflicts found</Text>
+              <Text style={styles.safeTitle}>No new conflicts found in this check</Text>
             </View>
             <Text style={styles.safeBody}>
-              Your regular medicines look steady at kidney reading {egfr}. Always confirm any new
-              medicine with your doctor or pharmacist.
+              The live engine assessed this list at kidney reading {egfr} mL/min/1.73m² and
+              returned no new alerts. This is not a guarantee of safety — always confirm
+              any new medicine with your doctor or pharmacist.
             </Text>
-
-            <Pressable
-              onPress={() => setNotesOpen((v) => !v)}
-              accessibilityRole="button"
-              style={styles.notesToggle}
-            >
-              {notesOpen ? (
-                <ChevronDown size={16} strokeWidth={1.85} color={colors.safeInk} />
-              ) : (
-                <ChevronRight size={16} strokeWidth={1.85} color={colors.safeInk} />
-              )}
-              <Text style={styles.notesToggleText}>
-                {notesOpen ? 'Hide routine reminders' : `View ${DEFAULT_BASELINE_NOTES.length} routine reminders`}
+            {evaluation.baselineSummary ? (
+              <Text style={styles.safeBody}>{evaluation.baselineSummary}</Text>
+            ) : null}
+          </View>
+        ) : (
+          <View style={styles.incompleteCard} accessibilityRole="alert">
+            <View style={styles.safeHeader}>
+              <HelpCircle size={22} strokeWidth={1.85} color={colors.warningInk} />
+              <Text style={styles.incompleteTitle}>
+                {topicalNotices.length > 0 && !isIncomplete
+                  ? 'No systemic conflicts shown — skin-applied items UNASSESSED'
+                  : 'No conflicts shown — but this check is incomplete'}
               </Text>
-            </Pressable>
-
-            {notesOpen ? (
-              <View style={styles.notesList}>
-                {DEFAULT_BASELINE_NOTES.map((n) => (
-                  <Text key={n} style={styles.noteLine}>
-                    • {n}
-                  </Text>
-                ))}
-              </View>
+            </View>
+            <Text style={styles.safeBody}>
+              Do not read this as &quot;all clear&quot;: {incompleteReasons.join('; ')}. Please
+              ask your doctor or pharmacist before taking a new medicine.
+            </Text>
+            {evaluation.baselineSummary ? (
+              <Text style={styles.safeBody}>{evaluation.baselineSummary}</Text>
             ) : null}
           </View>
         )
@@ -296,27 +573,13 @@ export function ActionCardList({
         </View>
       ) : null}
 
-      {topicalUnassessed.map((t, idx) => (
-        <View key={`topical-u-${t.input}-${idx}`} style={styles.topicalCard}>
-          <View style={styles.topicalHeader}>
-            <View style={styles.topicalTitleRow}>
-              <Droplets size={20} strokeWidth={1.85} color={colors.topicalInk} />
-              <Text style={styles.topicalTitle}>{t.input} — applied on skin</Text>
-            </View>
-          </View>
-          <Text style={styles.topicalBody}>
-            Creams and gels are not swallowed like tablets, so they are kept separate. Ask your
-            pharmacist if you are unsure about using it alongside regular medicines.
-          </Text>
-        </View>
-      ))}
-
-      {visibleUnassessed.map((u, idx) => (
-        <View key={`${u.input}-${idx}`} style={styles.unassessedCard}>
+      {evaluation.unassessed.map((u, idx) => (
+        <View key={`${u.input}-${idx}`} style={styles.unassessedCard} accessibilityRole="alert">
           <View style={styles.unassessedHead}>
             <HelpCircle size={20} strokeWidth={1.85} color={colors.unassessedInk} />
-            <Text style={styles.unassessedTitle}>Could not check {u.input}</Text>
+            <Text style={styles.unassessedTitle}>UNASSESSED — could not check {u.input}</Text>
           </View>
+          {u.banner ? <Text style={styles.unassessedBody}>{u.banner}</Text> : null}
           <Text style={styles.unassessedBody}>
             {u.detail ||
               'We do not have enough information on this medicine yet. Please ask your doctor or pharmacist before taking it.'}
@@ -330,6 +593,118 @@ export function ActionCardList({
 const styles = StyleSheet.create({
   list: {
     gap: spacing.md,
+  },
+  summaryCard: {
+    borderWidth: 1,
+    borderRadius: radii.card,
+    padding: spacing.xl,
+    gap: spacing.sm,
+  },
+  summaryTitle: {
+    flex: 1,
+    fontFamily: fonts.displaySemibold,
+    fontSize: 19,
+    lineHeight: 25,
+  },
+  summarySegments: {
+    fontFamily: fonts.medium,
+    fontSize: 14,
+    lineHeight: 21,
+    color: colors.ink,
+  },
+  summaryDegraded: {
+    fontFamily: fonts.medium,
+    fontSize: 14,
+    lineHeight: 21,
+    color: colors.ink,
+  },
+  summaryToggle: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  summaryToggleText: {
+    fontFamily: fonts.semibold,
+    fontSize: 14,
+    color: colors.inkSecondary,
+  },
+  detailBox: {
+    backgroundColor: colors.surfaceSubtle,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.panel,
+    padding: spacing.lg,
+    gap: spacing.xs,
+  },
+  detailHeading: {
+    fontFamily: fonts.semibold,
+    fontSize: 15,
+    color: colors.ink,
+    flexShrink: 1,
+  },
+  detailBody: {
+    fontFamily: fonts.regular,
+    fontSize: 14,
+    lineHeight: 21,
+    color: colors.inkSecondary,
+  },
+  degradedBanner: {
+    backgroundColor: colors.warningBg,
+    borderWidth: 1.5,
+    borderColor: colors.warningBorder,
+    borderRadius: radii.card,
+    padding: spacing.xl,
+    gap: spacing.sm,
+  },
+  bannerHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  bannerTitle: {
+    flex: 1,
+    fontFamily: fonts.displaySemibold,
+    fontSize: 18,
+    lineHeight: 24,
+    color: colors.warningInk,
+  },
+  bannerBody: {
+    fontFamily: fonts.regular,
+    fontSize: 15,
+    lineHeight: 22,
+    color: colors.ink,
+  },
+  bannerMeta: {
+    fontFamily: fonts.semibold,
+    fontSize: 13,
+    lineHeight: 19,
+    color: colors.inkSecondary,
+  },
+  sourceLine: {
+    gap: 2,
+    paddingHorizontal: spacing.xs,
+  },
+  sourceText: {
+    fontFamily: fonts.regular,
+    fontSize: 13,
+    lineHeight: 19,
+    color: colors.inkSecondary,
+  },
+  incompleteCard: {
+    backgroundColor: colors.warningBg,
+    borderWidth: 1.5,
+    borderColor: colors.warningBorder,
+    borderRadius: radii.card,
+    padding: spacing.xl,
+    gap: spacing.sm,
+  },
+  incompleteTitle: {
+    flex: 1,
+    fontFamily: fonts.displaySemibold,
+    fontSize: 19,
+    lineHeight: 25,
+    color: colors.warningInk,
   },
   actionCard: {
     borderWidth: 1,
@@ -540,47 +915,11 @@ const styles = StyleSheet.create({
     color: colors.safeInk,
     flexShrink: 1,
   },
-  limitedEmptyCard: {
-    backgroundColor: colors.warningBg,
-    borderWidth: 1,
-    borderColor: colors.warningBorder,
-    borderRadius: radii.card,
-    padding: spacing.xl,
-    gap: spacing.sm,
-  },
-  limitedEmptyTitle: {
-    fontFamily: fonts.displaySemibold,
-    fontSize: 19,
-    color: colors.warningInk,
-    flexShrink: 1,
-  },
   safeBody: {
     fontFamily: fonts.regular,
     fontSize: 15,
     lineHeight: 23,
     color: colors.ink,
-  },
-  notesToggle: {
-    minHeight: 44,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    marginTop: spacing.xs,
-  },
-  notesToggleText: {
-    fontFamily: fonts.semibold,
-    fontSize: 14,
-    color: colors.safeInk,
-  },
-  notesList: {
-    gap: spacing.xs,
-    paddingLeft: spacing.xs,
-  },
-  noteLine: {
-    fontFamily: fonts.regular,
-    fontSize: 14,
-    lineHeight: 21,
-    color: colors.inkSecondary,
   },
   subFindingsBox: {
     backgroundColor: colors.surfaceSubtle,
