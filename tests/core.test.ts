@@ -1218,11 +1218,22 @@ describe('runPdfExport (Save summary as PDF)', () => {
     await assert.rejects(
       runPdfExport('<html>s</html>', okDeps({
         shareFile: async () => { throw new Error('no activity'); },
-        printHtml: async () => { throw new Error('print cancelled'); },
+        printHtml: async () => { throw new Error('printer unavailable'); },
       })),
       (err: unknown) => err instanceof PdfExportError && /Could not save the summary PDF/.test(err.message)
     );
     await assert.rejects(runPdfExport('  ', okDeps()), PdfExportError);
+  });
+
+  it('maps print-dialog cancel to a neutral outcome, not an error', async () => {
+    // expo-print iOS cancel rejections:
+    for (const message of ['Printing did not complete', 'Printer picker has been cancelled']) {
+      const out = await runPdfExport('<html>s</html>', okDeps({
+        isShareAvailable: async () => false,
+        printHtml: async () => { throw new Error(message); },
+      }));
+      assert.equal(out.kind, 'print_cancelled', message);
+    }
   });
 
   it('bounds a hung native stage with timeout then falls back', async () => {

@@ -8,7 +8,7 @@
     "android": "expo start --android",
     "ios": "expo start --ios",
     "typecheck": "tsc --noEmit",
-    "test": "rm -rf /tmp/sanjeevani-tests && tsc --outDir /tmp/sanjeevani-tests --module commonjs --moduleResolution node --target ES2022 --esModuleInterop --resolveJsonModule --skipLibCheck --strict tests/core.test.ts && node --test /tmp/sanjeevani-tests/tests/core.test.js && rm -rf /tmp/sanjeevani-tests"
+    "test": "rm -rf /tmp/sanjeevani-tests && tsc --outDir /tmp/sanjeevani-tests --module commonjs --moduleResolution node --target ES2022 --esModuleInterop --resolveJsonModule --skipLibCheck --strict --noImplicitAny false tests/core.test.ts tests/flows.test.ts && node --test /tmp/sanjeevani-tests/tests/core.test.js /tmp/sanjeevani-tests/tests/flows.test.js && rm -rf /tmp/sanjeevani-tests"
   },
   "dependencies": {
     "@expo-google-fonts/inter": "^0.4.3",

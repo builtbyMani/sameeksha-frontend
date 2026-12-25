@@ -341,6 +341,10 @@ export function getFreshVoiceCacheEntry(
     cache.delete(key);
     return null;
   }
+  // LRU refresh: a hit moves the entry to the newest end so eviction
+  // drops genuinely stale entries first (TTL still bounds reuse).
+  cache.delete(key);
+  cache.set(key, entry);
   return { ...entry, fromCache: true };
 }
 

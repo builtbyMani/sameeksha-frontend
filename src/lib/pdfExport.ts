@@ -80,6 +80,18 @@ export function buildReconciliationHtml(params: ReconciliationPdfParams): string
   const unassessed = (evaluation?.unassessed || []).filter(
     (u) => u.type !== 'topical_not_systemic'
   );
+  // A doctor reading only the PDF must be able to tell the check was
+  // degraded/incomplete — stamp it even when no evalError/stale flag is set.
+  const degradedStamp =
+    evaluation &&
+    (evaluation.degraded ||
+      evaluation.degradedWarning ||
+      evaluation.source !== 'backend_engine')
+      ? `<div class="disc"><strong>INCOMPLETE / DEGRADED CHECK</strong> — ${esc(
+          evaluation.degradedWarning ||
+            'the live checker did not complete a full check for this summary.'
+        )} (Source: ${esc(evaluation.source)}.) Absence of a warning below is not proof that a combination is safe — please review with your doctor or pharmacist.</div>`
+      : '';
   const dateStr = new Date().toISOString().slice(0, 10);
 
   return `<!DOCTYPE html>
@@ -110,6 +122,8 @@ export function buildReconciliationHtml(params: ReconciliationPdfParams): string
   </div>
 
   ${stale ? '<div class="disc"><strong>STALE/OFFLINE</strong> — exported while a re-check had failed; findings may not match the current list.</div>' : ''}
+
+  ${degradedStamp}
 
   ${
     patientView

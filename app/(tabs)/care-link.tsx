@@ -46,7 +46,7 @@ export default function MedicinesScreen() {
   const [exporting, setExporting] = useState(false);
   const exportingRef = useRef(false);
   const [exportStatus, setExportStatus] = useState<{
-    kind: 'success' | 'error';
+    kind: 'success' | 'info' | 'error';
     message: string;
   } | null>(null);
 
@@ -80,13 +80,24 @@ export default function MedicinesScreen() {
         evaluation,
         stale,
       });
-      setExportStatus({
-        kind: 'success',
-        message:
-          outcome.kind === 'shared'
-            ? 'Summary PDF ready.'
-            : 'Summary opened in the print dialog — choose “Save as PDF” there.',
-      });
+      // Only the share path proves a PDF exists. The print dialog resolving
+      // (Android: on display) does not prove the user saved anything, and a
+      // cancelled dialog is a neutral choice, not an error.
+      setExportStatus(
+        outcome.kind === 'shared'
+          ? { kind: 'success', message: 'Summary PDF ready.' }
+          : outcome.kind === 'print_cancelled'
+          ? {
+              kind: 'info',
+              message:
+                'Print cancelled — no PDF was saved. Tap “Save summary as PDF” to try again.',
+            }
+          : {
+              kind: 'info',
+              message:
+                'Print dialog opened — choose “Save as PDF” there to finish saving. If you close it without saving, no PDF is saved yet.',
+            }
+      );
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Could not save the summary PDF. Please try again.';

@@ -24,7 +24,12 @@ export interface PdfExportDeps {
 
 export type PdfExportOutcome =
   | { kind: 'shared'; uri: string }
-  | { kind: 'print_dialog'; uri: string | null };
+  // Print dialog was shown. On Android printAsync resolves when the dialog
+  // is displayed, not when the user saves/prints — so this is NOT proof a
+  // PDF was saved; UI wording must stay conditional.
+  | { kind: 'print_dialog'; uri: string | null }
+  // User cancelled the print dialog (iOS rejects). Neutral, not an error.
+  | { kind: 'print_cancelled'; uri: string | null };
 
 export const PDF_STAGE_TIMEOUT_MS = 20_000;
 
@@ -39,6 +44,18 @@ export class PdfExportError extends Error {
 
 function errorText(err: unknown): string {
   return err instanceof Error && err.message ? err.message : String(err);
+}
+
+/**
+ * expo-print iOS rejects a user-cancelled print dialog with
+ * "Printing did not complete" (completed=false) or
+ * "Printer picker has been cancelled". That is a user choice, not a
+ * failure — callers show a neutral message, never an error Alert.
+ */
+export function isPrintCancellation(err: unknown): boolean {
+  const code =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : '';
+  return /cancel|did not complete/i.test(`${code} ${errorText(err)}`);
 }
 
 export async function withPdfTimeout<T>(
@@ -117,6 +134,9 @@ export async function runPdfExport(
     await deps.printHtml(html); // user-paced dialog: no timeout
     return { kind: 'print_dialog', uri };
   } catch (printErr) {
+    if (isPrintCancellation(printErr)) {
+      return { kind: 'print_cancelled', uri };
+    }
     throw new PdfExportError(
       'print',
       `Could not save the summary PDF. ${generateFailure ?? ''} Print fallback also failed (${errorText(
