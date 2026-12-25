@@ -1173,3 +1173,62 @@ describe('did-you-mean search (confirm-required, never auto-add)', () => {
     assert.equal(getDidYouMean('xyzqqunknown', results), null);
   });
 });
+
+import { PdfExportError, runPdfExport, type PdfExportDeps } from '../src/lib/pdfExportLogic';
+
+describe('runPdfExport (Save summary as PDF)', () => {
+  const okDeps = (over: Partial<PdfExportDeps> = {}): PdfExportDeps => ({
+    printToFile: async () => ({ uri: 'file:///cache/summary.pdf' }),
+    verifyFile: () => true,
+    isShareAvailable: async () => true,
+    shareFile: async () => {},
+    printHtml: async () => {},
+    ...over,
+  });
+
+  it('shares the verified generated PDF', async () => {
+    let sharedUri = '';
+    const out = await runPdfExport('<html>summary</html>', okDeps({
+      shareFile: async (uri) => { sharedUri = uri; },
+    }));
+    assert.deepEqual(out, { kind: 'shared', uri: 'file:///cache/summary.pdf' });
+    assert.equal(sharedUri, 'file:///cache/summary.pdf');
+  });
+
+  it('falls back to native print dialog when sharing unavailable', async () => {
+    let printed = '';
+    const out = await runPdfExport('<html>s</html>', okDeps({
+      isShareAvailable: async () => false,
+      printHtml: async (h) => { printed = h; },
+    }));
+    assert.equal(out.kind, 'print_dialog');
+    assert.equal(printed, '<html>s</html>');
+  });
+
+  it('falls back to print dialog when generation rejects or file empty', async () => {
+    const out1 = await runPdfExport('<html>s</html>', okDeps({
+      printToFile: async () => { throw new Error('native print failed'); },
+    }));
+    assert.equal(out1.kind, 'print_dialog');
+    const out2 = await runPdfExport('<html>s</html>', okDeps({ verifyFile: () => false }));
+    assert.equal(out2.kind, 'print_dialog');
+  });
+
+  it('throws readable PdfExportError, never silent, when every path fails', async () => {
+    await assert.rejects(
+      runPdfExport('<html>s</html>', okDeps({
+        shareFile: async () => { throw new Error('no activity'); },
+        printHtml: async () => { throw new Error('print cancelled'); },
+      })),
+      (err: unknown) => err instanceof PdfExportError && /Could not save the summary PDF/.test(err.message)
+    );
+    await assert.rejects(runPdfExport('  ', okDeps()), PdfExportError);
+  });
+
+  it('bounds a hung native stage with timeout then falls back', async () => {
+    const out = await runPdfExport('<html>s</html>', okDeps({
+      printToFile: () => new Promise(() => {}),
+    }), 30);
+    assert.equal(out.kind, 'print_dialog');
+  });
+});

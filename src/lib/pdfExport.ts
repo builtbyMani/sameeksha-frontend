@@ -1,6 +1,7 @@
-import { Alert } from 'react-native';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
+import { File } from 'expo-file-system';
+import { runPdfExport, type PdfExportOutcome } from './pdfExportLogic';
 import { RAMESH_BASELINE_MEDS, RAMESH_PATIENT } from '../data/ramesh';
 import {
   dedupeSentences,
@@ -14,6 +15,15 @@ import { scrubLadip } from './scrub';
 export interface PdfTopicalNotice {
   brand: string;
   note?: string;
+}
+
+export interface ReconciliationPdfParams {
+  addedStrips: string[];
+  topicalNotices?: PdfTopicalNotice[];
+  egfr: number;
+  potassium: number;
+  evaluation: NormalizedEvaluation | null;
+  stale?: boolean;
 }
 
 function esc(value: string): string {
@@ -54,14 +64,8 @@ function formatBannerText(banner: string): string {
   return cleaned;
 }
 
-export function buildReconciliationHtml(params: {
-  addedStrips: string[];
-  topicalNotices?: PdfTopicalNotice[];
-  egfr: number;
-  potassium: number;
-  evaluation: NormalizedEvaluation | null;
-}): string {
-  const { addedStrips, topicalNotices = [], egfr, potassium, evaluation } = params;
+export function buildReconciliationHtml(params: ReconciliationPdfParams): string {
+  const { addedStrips, topicalNotices = [], egfr, potassium, evaluation, stale } = params;
   const allCards = evaluation ? getDisplayCards(evaluation) : [];
   const missingLabs = evaluation?.missingLabsForCollapse || [];
   const patientView = evaluation
@@ -99,11 +103,13 @@ export function buildReconciliationHtml(params: {
 </style>
 </head>
 <body>
-  <h1>Sanjeevani — Medicine Check Summary</h1>
+  <h1>Sameeksha — Medicine Check Summary</h1>
   <div class="sub">
     Date: ${esc(dateStr)} · Patient: ${esc(RAMESH_PATIENT.displayName)} (${esc(RAMESH_PATIENT.ageLabel)})<br/>
     Kidney test (eGFR): ${egfr} · Potassium: ${potassium}
   </div>
+
+  ${stale ? '<div class="disc"><strong>STALE/OFFLINE</strong> — exported while a re-check had failed; findings may not match the current list.</div>' : ''}
 
   ${
     patientView
@@ -160,26 +166,33 @@ export function buildReconciliationHtml(params: {
 </html>`;
 }
 
-export async function exportReconciliationPdf(params: {
-  addedStrips: string[];
-  topicalNotices?: PdfTopicalNotice[];
-  egfr: number;
-  potassium: number;
-  evaluation: NormalizedEvaluation | null;
-}): Promise<void> {
+/**
+ * Builds the PDF, verifies the file, and opens the share sheet. Any native
+ * stall/rejection is bounded by timeout and falls back to the native print
+ * dialog (Save as PDF); only total failure throws, with a readable message.
+ * Never a silent no-op.
+ */
+export async function exportReconciliationPdf(
+  params: ReconciliationPdfParams
+): Promise<PdfExportOutcome> {
   const html = buildReconciliationHtml(params);
-  const { uri } = await Print.printToFileAsync({ html });
-  const canShare = await Sharing.isAvailableAsync();
-  if (!canShare) {
-    Alert.alert(
-      'Sharing unavailable',
-      'Your device cannot open the share sheet for this PDF right now.'
-    );
-    return;
-  }
-  await Sharing.shareAsync(uri, {
-    mimeType: 'application/pdf',
-    dialogTitle: 'Share Medicine Check Summary (PDF)',
-    UTI: 'com.adobe.pdf',
+  return runPdfExport(html, {
+    printToFile: (h) => Print.printToFileAsync({ html: h }),
+    verifyFile: (uri) => {
+      try {
+        const file = new File(uri);
+        return file.exists && (file.size ?? 0) > 0;
+      } catch {
+        return false;
+      }
+    },
+    isShareAvailable: () => Sharing.isAvailableAsync(),
+    shareFile: (uri) =>
+      Sharing.shareAsync(uri, {
+        mimeType: 'application/pdf',
+        dialogTitle: 'Save summary as PDF',
+        UTI: 'com.adobe.pdf',
+      }),
+    printHtml: (h) => Print.printAsync({ html: h }),
   });
 }
