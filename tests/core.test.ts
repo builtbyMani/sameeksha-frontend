@@ -19,16 +19,26 @@ import {
   buildVoiceCacheKey,
   buildVoiceQueryPayload,
   formatVoiceProvider,
+  getRotatingVoiceExample,
   getVoiceGatePresentation,
   normalizeVoiceHealth,
   normalizeVoiceQueryResponse,
   setVoiceCacheEntry,
   VOICE_CACHE_CAP,
   VOICE_CHIPS,
+  VOICE_EXAMPLE_CHIPS,
+  VOICE_ROTATING_EXAMPLES,
   type VoiceQueryResponse,
 } from '../src/lib/voiceLogic';
+import { buildHomeStatusSummary } from '../src/lib/homeSummary';
 import { detectPhi } from '../src/lib/phi';
 import { scrubLadip, scrubLadipDeep } from '../src/lib/scrub';
+import { normalizeBaseUrl, parseBaseUrl } from '../src/lib/baseUrl';
+import {
+  appendLocalFilePart,
+  classifyHttpFailure,
+  HttpRequestError,
+} from '../src/lib/http';
 
 describe('scrubLadip', () => {
   it('replaces every LADIP mention with Sanjeevani', () => {
@@ -517,9 +527,207 @@ describe('voice contract helpers', () => {
 
     assert.equal(formatVoiceProvider('sarvam:saaras:v4'), 'Sarvam Voice');
     assert.equal(formatVoiceProvider('groq:whisper-large-v3-turbo'), 'Groq STT');
-    assert.equal(formatVoiceProvider(null), 'Phone Voice');
+    assert.equal(formatVoiceProvider(null), 'Unknown Voice');
+    assert.equal(formatVoiceProvider('phone-local'), 'Phone Voice');
     assert.equal(getVoiceGatePresentation('EMERGENCY_GUARD', 'en-IN').tone, 'urgent');
     assert.equal(getVoiceGatePresentation('TOPICAL_NOT_SYSTEMIC', 'te-IN').tone, 'topical');
     assert.equal(normalizeVoiceHealth({ status: 'ok', stt: null, tts: null }).ttsAvailable, false);
+  });
+});
+
+describe('base URL normalization', () => {
+  it('strips pasted /api/v1 suffixes and adds http scheme for LAN hosts', () => {
+    assert.equal(
+      normalizeBaseUrl('http://10.10.71.23:8000/api/v1'),
+      'http://10.10.71.23:8000'
+    );
+    assert.equal(normalizeBaseUrl('10.10.71.23:8000/api/'), 'http://10.10.71.23:8000');
+    assert.equal(
+      normalizeBaseUrl('https://example.test/prefix/api/v1/'),
+      'https://example.test/prefix'
+    );
+  });
+
+  it('rejects garbage and drops embedded credentials', () => {
+    assert.equal(parseBaseUrl('javascript:alert(1)'), null);
+    assert.equal(parseBaseUrl('http://999.1.1.1:8000'), null);
+    assert.equal(
+      normalizeBaseUrl('http://user:pass@192.168.1.5:8000/api/v1'),
+      'http://192.168.1.5:8000'
+    );
+  });
+});
+
+describe('Expo SDK 58 multipart file parts', () => {
+  it('appends a bytes-backed part, never a {uri,name,type} part or Blob view', async () => {
+    const appendedParts: Array<[string, unknown]> = [];
+    const form = {
+      append: (field: string, value: unknown) => {
+        appendedParts.push([field, value]);
+      },
+    } as unknown as FormData;
+    const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0x00]);
+    const appended = await appendLocalFilePart(
+      form,
+      'file',
+      {
+        name: 'cache.jpg',
+        type: 'image/jpeg',
+        size: bytes.byteLength,
+        exists: true,
+        bytes: async () => bytes,
+      },
+      { fileName: 'strip.jpg', mimeType: 'image/jpeg', fallbackFileName: 'strip.jpg' }
+    );
+    assert.deepEqual(appended, {
+      fileName: 'strip.jpg',
+      mimeType: 'image/jpeg',
+      byteLength: 4,
+    });
+    assert.equal(appendedParts[0]?.[0], 'file');
+    const part = appendedParts[0]?.[1] as {
+      name?: string;
+      type?: string;
+      uri?: string;
+      bytes?: () => Promise<Uint8Array>;
+    };
+    assert.equal(part.name, 'strip.jpg');
+    assert.equal(part.type, 'image/jpeg');
+    assert.equal(part.uri, undefined);
+    assert.equal(typeof part.bytes, 'function');
+    assert.deepEqual(await part.bytes?.(), bytes);
+  });
+
+  it('classifies timeout and real network messages distinctly', () => {
+    assert.equal(
+      classifyHttpFailure(new HttpRequestError('timeout', 'Request timed out after 10ms', 10)).kind,
+      'timeout'
+    );
+    const failure = classifyHttpFailure(new Error('Unsupported FormDataPart implementation'));
+    assert.equal(failure.kind, 'network');
+    assert.match(failure.message, /Unsupported FormDataPart/);
+  });
+});
+
+describe('home status summary (calm one-card presentation)', () => {
+  const fullEngine = {
+    source: 'backend_engine',
+    counts_are_computed: true,
+    evidence_status: 'FULL',
+    provenance: { ddinter_available: true },
+  };
+
+  it('summarises graded alerts + unknown pairs in one card, no degraded banner', () => {
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      grouped_cards: [
+        { id: 'a', severity: 'major', delta_status: 'new_delta' },
+        { id: 'b', severity: 'major', delta_status: 'new_delta' },
+        { id: 'c', severity: 'moderate', delta_status: 'baseline_visible' },
+        { id: 'd', severity: 'moderate', delta_status: 'baseline_visible' },
+        { id: 'e', severity: 'minor', delta_status: 'baseline_visible' },
+      ],
+      unassessed: [{ type: 'unknown_severity_pairs', pair_count: 8 }],
+    });
+    const summary = buildHomeStatusSummary(evaluation);
+    assert.equal(summary.headline, '5 graded alerts to review');
+    assert.ok(
+      summary.segments.some((s) =>
+        s.includes('8 unknown-severity pairs UNASSESSED')
+      )
+    );
+    // Complete live-engine result: unknown pairs are incomplete, not degraded.
+    assert.equal(summary.isTrulyDegraded, false);
+    assert.equal(summary.degradedLine, null);
+    assert.equal(summary.isAssessedClear, false);
+    assert.equal(summary.tone, 'major');
+    assert.equal(summary.hasNewGradedAlerts, true);
+    assert.equal(summary.detailCount, 6);
+  });
+
+  it('unknown-only baseline is UNASSESSED-toned, never green, never degraded', () => {
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'UNASSESSED_PRESENT',
+      grouped_cards: [],
+      unassessed: [{ type: 'unknown_severity_pairs', pair_count: 8 }],
+    });
+    const summary = buildHomeStatusSummary(evaluation, 1);
+    assert.equal(summary.tone, 'unassessed');
+    assert.equal(summary.isAssessedClear, false);
+    assert.equal(summary.isTrulyDegraded, false);
+    assert.match(summary.headline, /UNASSESSED/);
+    assert.ok(summary.segments.some((s) => s.includes('skin-applied')));
+    assert.equal(summary.hasNewGradedAlerts, false);
+  });
+
+  it('offline/degraded results keep one degraded line and never look clear', () => {
+    const evaluation = buildOfflineFallbackEvaluation(
+      ['Telma-H', 'Glycomet-GP 1', 'Atorva 20', 'Ecosprin 75'],
+      [],
+      { egfr: 62, potassium: 4.2, age: 68 },
+      true
+    );
+    const summary = buildHomeStatusSummary(evaluation);
+    assert.equal(summary.isTrulyDegraded, true);
+    assert.match(summary.degradedLine ?? '', /Offline/);
+    assert.equal(summary.isAssessedClear, false);
+    assert.notEqual(summary.tone, 'clear');
+  });
+
+  it('green only for a complete assessed-clear live-engine check', () => {
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'NO_NEW_ALERTS_ASSESSED',
+      grouped_cards: [],
+      unassessed: [],
+    });
+    const summary = buildHomeStatusSummary(evaluation);
+    assert.equal(summary.tone, 'clear');
+    assert.equal(summary.isAssessedClear, true);
+    assert.equal(summary.degradedLine, null);
+    // A topical notice alone revokes the green tone.
+    const withTopical = buildHomeStatusSummary(evaluation, 1);
+    assert.notEqual(withTopical.tone, 'clear');
+    assert.equal(withTopical.isAssessedClear, false);
+  });
+});
+
+describe('voice discoverability examples', () => {
+  it('keeps 3 locked chips and adds 3 example chips per language (6 total)', () => {
+    for (const lang of ['en-IN', 'te-IN'] as const) {
+      assert.equal(VOICE_CHIPS[lang].length, 3);
+      assert.equal(VOICE_EXAMPLE_CHIPS[lang].length, 3);
+      assert.deepEqual(
+        VOICE_EXAMPLE_CHIPS[lang].map((c) => c.id),
+        ['why-flagged', 'labs', 'what-changed']
+      );
+    }
+  });
+
+  it('rotating hint covers interactions/labs/why/changed/discharge and wraps', () => {
+    const en = VOICE_ROTATING_EXAMPLES['en-IN'].join(' ');
+    for (const topic of ['interactions', 'flagged', 'lab', 'changed', 'discharge']) {
+      assert.ok(en.toLowerCase().includes(topic), topic);
+    }
+    assert.equal(getRotatingVoiceExample('en-IN', 0), VOICE_ROTATING_EXAMPLES['en-IN'][0]);
+    assert.equal(
+      getRotatingVoiceExample('en-IN', VOICE_ROTATING_EXAMPLES['en-IN'].length),
+      VOICE_ROTATING_EXAMPLES['en-IN'][0]
+    );
+    assert.equal(
+      getRotatingVoiceExample('te-IN', -1),
+      VOICE_ROTATING_EXAMPLES['te-IN'][VOICE_ROTATING_EXAMPLES['te-IN'].length - 1]
+    );
+  });
+});
+
+describe('fail-closed evaluation normalization', () => {
+  it('never manufactures assessed-clear from missing provenance', () => {
+    const norm = normalizeEvaluateResponse({ status: 'NO_NEW_ALERTS_ASSESSED' });
+    assert.equal(norm.status, 'UNASSESSED');
+    assert.equal(norm.degraded, true);
+    assert.notEqual(norm.source, 'backend_engine');
   });
 });

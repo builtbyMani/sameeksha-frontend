@@ -1,4 +1,5 @@
 import seedData from '../data/seed.json';
+import topBrandsData from '../data/topBrands.json';
 
 export type SearchKind = 'brand' | 'overlay' | 'salt' | 'ayush';
 
@@ -71,8 +72,6 @@ function levenshtein(a: string, b: string): number {
   return prev[b.length];
 }
 
-const OVERLAY_ALIAS_MAP = new Map<string, SearchItem>();
-
 function buildIndex(): SearchItem[] {
   const items: SearchItem[] = [];
   const seen = new Set<string>();
@@ -121,7 +120,7 @@ function buildIndex(): SearchItem[] {
     const aliases = entry.aliases || [];
     const baseKeys = [norm(entry.brand), ...aliases.map(norm)];
     for (const s of baseSalts) baseKeys.push(norm(s.inn));
-    const baseItem: SearchItem = {
+    push({
       name: entry.brand,
       kind: 'overlay',
       salts: baseSalts,
@@ -130,13 +129,7 @@ function buildIndex(): SearchItem[] {
       sourceLabel: 'ocr_curated_overlay',
       note: entry.note,
       searchKeys: Array.from(new Set(baseKeys)),
-    };
-    push(baseItem);
-    OVERLAY_ALIAS_MAP.set(norm(entry.brand), baseItem);
-    for (const alias of aliases) {
-      const ak = norm(alias);
-      if (ak && !OVERLAY_ALIAS_MAP.has(ak)) OVERLAY_ALIAS_MAP.set(ak, baseItem);
-    }
+    });
     for (const variant of entry.variants || []) {
       const vSalts: SearchSalt[] = (variant.salts || []).map((s) => ({
         inn: s.inn,
@@ -144,7 +137,7 @@ function buildIndex(): SearchItem[] {
         note: s.note,
       }));
       const vKeys = [norm(variant.name), norm(entry.brand), ...vSalts.map((s) => norm(s.inn))];
-      const variantItem: SearchItem = {
+      push({
         name: variant.name,
         kind: 'overlay',
         salts: vSalts,
@@ -153,10 +146,38 @@ function buildIndex(): SearchItem[] {
         sourceLabel: 'ocr_curated_overlay',
         note: variant.note,
         searchKeys: Array.from(new Set(vKeys)),
-      };
-      push(variantItem);
-      OVERLAY_ALIAS_MAP.set(norm(variant.name), variantItem);
+      });
     }
+  }
+
+  // Top Indian brands (backend indian_fdc_map): Benadryl, Pan-D, Augmentin…
+  // confirm_required brands must go through exact-variant confirmation.
+  const topBrands = (topBrandsData.brands || {}) as Record<
+    string,
+    {
+      salts: Array<{ inn: string; dose_mg?: number | null }>;
+      aliases?: string[];
+      confirm_required?: boolean;
+      note?: string;
+    }
+  >;
+  for (const [brand, entry] of Object.entries(topBrands)) {
+    const salts: SearchSalt[] = (entry.salts || []).map((s) => ({
+      inn: s.inn,
+      dose_mg: typeof s.dose_mg === 'number' ? s.dose_mg : null,
+    }));
+    const keys = [norm(brand), ...(entry.aliases || []).map(norm)];
+    for (const s of salts) keys.push(norm(s.inn));
+    push({
+      name: brand,
+      kind: 'overlay',
+      salts,
+      systemic: true,
+      verifyAlways: Boolean(entry.confirm_required),
+      sourceLabel: 'indian_fdc_map',
+      note: entry.note,
+      searchKeys: Array.from(new Set(keys)),
+    });
   }
 
   for (const salt of Object.keys(knownSalts)) {
@@ -217,9 +238,26 @@ function scoreItem(item: SearchItem, qNorm: string): number {
 export function fuzzySearchSeed(query: string, limit = 8): SearchItem[] {
   const qNorm = norm(query);
   if (!qNorm) return [];
+  const tokens = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3);
   const scored: Array<{ item: SearchItem; score: number }> = [];
   for (const item of INDEX) {
-    const score = scoreItem(item, qNorm);
+    let score = scoreItem(item, qNorm);
+    // Garbled multi-word queries ("bennett railway" for Benadryl): score
+    // each token, with a shared 3-letter onset bonus. Fuzzy hits are
+    // suggestions only — selection still goes through confirmation.
+    for (const tok of tokens) {
+      score = Math.max(score, scoreItem(item, tok));
+      if (score < 56) {
+        for (const key of item.searchKeys) {
+          if (key.startsWith(tok.slice(0, 3)) && levenshtein(tok, key) <= 3) {
+            score = Math.max(score, 57);
+          }
+        }
+      }
+    }
     if (score >= 56) scored.push({ item, score });
   }
   scored.sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name));
@@ -228,18 +266,13 @@ export function fuzzySearchSeed(query: string, limit = 8): SearchItem[] {
 
 /**
  * Look up curated overlay metadata (e.g. Volini Gel -> systemic: false, verify_always: true).
- * Matches exact brand names, variant names, and curated aliases (excludes raw salt INNs).
  */
 export function lookupOverlayEntry(name: string): SearchItem | null {
   const target = norm(name);
   if (!target) return null;
-  const direct = OVERLAY_ALIAS_MAP.get(target);
-  if (direct) return direct;
-  // Fall back to explicit searchKeys match excluding single-ingredient salt keys when possible.
   for (const item of INDEX) {
     if (item.kind !== 'overlay') continue;
-    const saltKeys = new Set(item.salts.map((s) => norm(s.inn)));
-    if (item.searchKeys.some((k) => k === target && !saltKeys.has(k))) return item;
+    if (norm(item.name) === target || item.searchKeys[0] === target) return item;
   }
   return null;
 }
