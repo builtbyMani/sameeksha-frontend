@@ -15,7 +15,14 @@ import { AlertTriangle, Plus, X } from 'lucide-react-native';
 import { RAMESH_PATIENT, SANDBOX_QUICK_CHIPS } from '../../src/data/ramesh';
 import type { NormalizedEvaluation, ParsedApiError } from '../../src/lib/apiAdapter';
 import { evaluateRegimenApi } from '../../src/lib/apiClient';
-import { formatSaltsSummary, fuzzySearchSeed, lookupOverlayEntry } from '../../src/lib/fuzzySearch';
+import {
+  formatSaltsSummary,
+  fuzzySearchSeed,
+  getDidYouMean,
+  isExactSearchMatch,
+  lookupOverlayEntry,
+  type SearchItem,
+} from '../../src/lib/fuzzySearch';
 import { detectPhi, PHI_BLOCK_MESSAGE } from '../../src/lib/phi';
 import { useAppState, type TopicalNotice } from '../../src/state/AppContext';
 import { ActionCardList } from '../../src/components/ActionCardList';
@@ -41,6 +48,13 @@ export default function CompareScreen() {
     () => (input.trim().length >= 2 && !phiCheck.hasPhi ? fuzzySearchSeed(input, 5) : []),
     [input, phiCheck.hasPhi]
   );
+  // "citrizen" -> "Did you mean Cetirizine?" Confirm-required; typed
+  // text that matches nothing known is never silently added.
+  const didYouMean = useMemo(
+    () => getDidYouMean(input, suggestions),
+    [input, suggestions]
+  );
+  const [pendingDidYouMean, setPendingDidYouMean] = useState<SearchItem | null>(null);
 
   const clearResults = () => {
     reqSeqRef.current += 1;
@@ -70,6 +84,35 @@ export default function CompareScreen() {
     clearResults();
     setSelected((prev) => [...prev, clean]);
     setInput('');
+  };
+
+  const addTypedInput = () => {
+    const clean = input.trim();
+    if (!clean) return;
+    if (isExactSearchMatch(clean, suggestions)) {
+      const exact =
+        suggestions.find(
+          (i) => i.name.toLowerCase() === clean.toLowerCase()
+        ) ?? suggestions[0];
+      addDrug(exact.name);
+      return;
+    }
+    if (didYouMean) {
+      setPendingDidYouMean(didYouMean);
+      return;
+    }
+    setCapNote(
+      `We could not find “${clean}”. Please check the spelling on the strip, or ask your pharmacist. It has not been added.`
+    );
+  };
+
+  const handleSuggestionPress = (item: SearchItem) => {
+    if (didYouMean && item.name === didYouMean.name && !pendingDidYouMean) {
+      setPendingDidYouMean(item);
+      return;
+    }
+    setPendingDidYouMean(null);
+    addDrug(item.name);
   };
 
   const removeDrug = (name: string) => {
@@ -173,8 +216,8 @@ export default function CompareScreen() {
           <View style={styles.inputRow}>
             <TextInput
               value={input}
-              onChangeText={setInput}
-              onSubmitEditing={() => addDrug(input)}
+              onChangeText={(t) => { setPendingDidYouMean(null); setInput(t); }}
+              onSubmitEditing={addTypedInput}
               placeholder="Type a medicine name..."
               placeholderTextColor={colors.inkMutedOnWhite}
               autoCapitalize="none"
@@ -182,7 +225,7 @@ export default function CompareScreen() {
               style={styles.input}
             />
             <Pressable
-              onPress={() => addDrug(input)}
+              onPress={addTypedInput}
               disabled={!input.trim() || selected.length >= 5}
               accessibilityRole="button"
               accessibilityLabel="Add medicine"
@@ -195,12 +238,63 @@ export default function CompareScreen() {
             </Pressable>
           </View>
 
+          {didYouMean && !pendingDidYouMean ? (
+            <Pressable
+              onPress={() => handleSuggestionPress(didYouMean)}
+              accessibilityRole="button"
+              accessibilityLabel={`Did you mean ${didYouMean.name}? Tap to confirm before adding`}
+              style={styles.didYouMeanBox}
+            >
+              <Text style={styles.didYouMeanText}>
+                Did you mean{' '}
+                <Text style={styles.didYouMeanName}>{didYouMean.name}</Text>?
+              </Text>
+              <Text style={styles.didYouMeanHint}>
+                Tap to confirm — nothing is added until you say yes.
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {pendingDidYouMean ? (
+            <View style={styles.didYouMeanBox} accessibilityRole="alert">
+              <Text style={styles.didYouMeanText}>
+                Did you mean {pendingDidYouMean.name}?
+              </Text>
+              <Text style={styles.didYouMeanHint}>
+                You typed “{input.trim()}”. Please check this is the medicine
+                on your strip: {formatSaltsSummary(pendingDidYouMean.salts)}
+              </Text>
+              <Pressable
+                onPress={() => {
+                  const item = pendingDidYouMean;
+                  setPendingDidYouMean(null);
+                  addDrug(item.name);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Yes, add ${pendingDidYouMean.name}`}
+                style={styles.confirmBtn}
+              >
+                <Text style={styles.confirmBtnText}>
+                  Yes, add {pendingDidYouMean.name}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setPendingDidYouMean(null)}
+                accessibilityRole="button"
+                accessibilityLabel="No, do not add"
+                style={styles.cancelBtn}
+              >
+                <Text style={styles.cancelBtnText}>No, not this one</Text>
+              </Pressable>
+            </View>
+          ) : null}
+
           {suggestions.length > 0 ? (
             <View style={styles.dropdown}>
               {suggestions.map((item, idx) => (
                 <Pressable
                   key={`${item.kind}-${item.name}`}
-                  onPress={() => addDrug(item.name)}
+                  onPress={() => handleSuggestionPress(item)}
                   style={[
                     styles.dropRow,
                     idx === suggestions.length - 1 && styles.lastRow,
@@ -326,6 +420,48 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 19,
     color: colors.inkMutedOnWhite,
+  },
+  didYouMeanBox: {
+    backgroundColor: colors.pastelBlue,
+    borderWidth: 1,
+    borderColor: colors.pastelBlueBorder,
+    borderRadius: radii.panel,
+    padding: spacing.lg,
+    gap: spacing.sm,
+  },
+  didYouMeanText: {
+    fontFamily: fonts.medium,
+    fontSize: 17,
+    lineHeight: 24,
+    color: colors.ink,
+  },
+  didYouMeanName: { fontFamily: fonts.bold, color: colors.brandBlueInk },
+  didYouMeanHint: {
+    fontFamily: fonts.regular,
+    fontSize: 14,
+    lineHeight: 20,
+    color: colors.inkSecondary,
+  },
+  confirmBtn: {
+    minHeight: layout.primaryCtaHeight,
+    backgroundColor: colors.cta,
+    borderRadius: radii.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.lg,
+  },
+  confirmBtnText: {
+    fontFamily: fonts.semibold,
+    fontSize: 15,
+    color: colors.surface,
+    textAlign: 'center',
+  },
+  cancelBtn: { minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+  cancelBtnText: {
+    fontFamily: fonts.semibold,
+    fontSize: 15,
+    color: colors.inkSecondary,
+    textDecorationLine: 'underline',
   },
   capNote: {
     fontFamily: fonts.medium,

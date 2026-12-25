@@ -9,12 +9,22 @@ import {
   getDisplayCards,
   isScannerBlocked,
   normalizeCardProvenance,
+  dedupeSentences,
   normalizeEvaluateResponse,
   normalizeHealth,
   parseApiError,
   validateEvaluateRequest,
 } from '../src/lib/apiAdapter';
-import { fuzzySearchSeed, lookupOverlayEntry } from '../src/lib/fuzzySearch';
+import {
+  fuzzySearchSeed,
+  getDidYouMean,
+  isExactSearchMatch,
+  lookupOverlayEntry,
+} from '../src/lib/fuzzySearch';
+import {
+  buildPatientView,
+  containsTechnicalWords,
+} from '../src/lib/patientView';
 import {
   buildVoiceCacheKey,
   buildVoiceQueryPayload,
@@ -617,7 +627,7 @@ describe('home status summary (calm one-card presentation)', () => {
     provenance: { ddinter_available: true },
   };
 
-  it('summarises graded alerts + unknown pairs in one card, no degraded banner', () => {
+  it('patient-simple dangerous card + plain gaps line, counts in doctor layer', () => {
     const evaluation = normalizeEvaluateResponse({
       ...fullEngine,
       status: 'ACTION_REQUIRED',
@@ -631,12 +641,15 @@ describe('home status summary (calm one-card presentation)', () => {
       unassessed: [{ type: 'unknown_severity_pairs', pair_count: 8 }],
     });
     const summary = buildHomeStatusSummary(evaluation);
-    assert.equal(summary.headline, '5 graded alerts to review');
-    assert.ok(
-      summary.segments.some((s) =>
-        s.includes('8 unknown-severity pairs UNASSESSED')
-      )
-    );
+    // Patient layer: one plain state + line + gaps line, no counts/jargon.
+    assert.equal(summary.headline, '🔴 Dangerous — ask doctor first');
+    assert.ok(summary.segments.some((s) => s.includes('could not be checked')));
+    for (const seg of [summary.headline, ...summary.segments]) {
+      assert.equal(containsTechnicalWords(seg), false, seg);
+      assert.ok(!/\b8\b/.test(seg), seg);
+    }
+    // Counts live in the doctor layer instead.
+    assert.equal(buildPatientView(evaluation).doctor.counts.unknownSeverityPairs, 8);
     // Complete live-engine result: unknown pairs are incomplete, not degraded.
     assert.equal(summary.isTrulyDegraded, false);
     assert.equal(summary.degradedLine, null);
@@ -646,7 +659,7 @@ describe('home status summary (calm one-card presentation)', () => {
     assert.equal(summary.detailCount, 6);
   });
 
-  it('unknown-only baseline is UNASSESSED-toned, never green, never degraded', () => {
+  it('unknown-only baseline is could-not-check, never green, never degraded', () => {
     const evaluation = normalizeEvaluateResponse({
       ...fullEngine,
       status: 'UNASSESSED_PRESENT',
@@ -657,8 +670,8 @@ describe('home status summary (calm one-card presentation)', () => {
     assert.equal(summary.tone, 'unassessed');
     assert.equal(summary.isAssessedClear, false);
     assert.equal(summary.isTrulyDegraded, false);
-    assert.match(summary.headline, /UNASSESSED/);
-    assert.ok(summary.segments.some((s) => s.includes('skin-applied')));
+    assert.equal(summary.headline, '⚪ Could not check — ask pharmacist');
+    assert.ok(summary.segments.some((s) => s.includes('could not check')));
     assert.equal(summary.hasNewGradedAlerts, false);
   });
 
@@ -671,7 +684,7 @@ describe('home status summary (calm one-card presentation)', () => {
     );
     const summary = buildHomeStatusSummary(evaluation);
     assert.equal(summary.isTrulyDegraded, true);
-    assert.match(summary.degradedLine ?? '', /Offline/);
+    assert.match(summary.degradedLine ?? '', /could not reach the checking service/);
     assert.equal(summary.isAssessedClear, false);
     assert.notEqual(summary.tone, 'clear');
   });
@@ -729,5 +742,224 @@ describe('fail-closed evaluation normalization', () => {
     assert.equal(norm.status, 'UNASSESSED');
     assert.equal(norm.degraded, true);
     assert.notEqual(norm.source, 'backend_engine');
+  });
+});
+
+describe('patient-simple 4-state result layer', () => {
+  const fullEngine = {
+    source: 'backend_engine',
+    counts_are_computed: true,
+    evidence_status: 'FULL',
+    provenance: { ddinter_available: true },
+  };
+  const salts = (addedBrand: string, addedSalt: string) => [
+    { name: 'telmisartan', source_brand: 'Telma-H', origin: 'baseline' },
+    { name: addedSalt, source_brand: addedBrand, origin: 'addition' },
+  ];
+  const patientText = (v: ReturnType<typeof buildPatientView>) =>
+    [v.headline, v.patientLine, v.gapsLine ?? ''].join(' ');
+
+  it('Pan 40 moderate + gaps: 🟡 check, plain line naming both, gaps line, no jargon/counts', () => {
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: salts('Pan 40', 'pantoprazole'),
+      grouped_cards: [
+        {
+          id: 'pan',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          title: 'Reduced antiplatelet effect',
+          mechanism_and_source:
+            'Pantoprazole may reduce activation. Pantoprazole may reduce activation.',
+          sub_alerts: [
+            {
+              pair: ['pantoprazole', 'telmisartan'],
+              severity: 'moderate',
+              mechanism: 'Pantoprazole may reduce activation.',
+              source: 'DDInter 2.0',
+            },
+          ],
+          provenance: [
+            { type: 'DDINTER_2_0', note: 'Pantoprazole may reduce activation.' },
+          ],
+        },
+      ],
+      unassessed: [{ type: 'unknown_severity_pairs', pair_count: 3 }],
+    });
+    const view = buildPatientView(evaluation);
+    assert.equal(view.state, 'check');
+    assert.equal(view.headline, 'Check with doctor');
+    assert.match(view.patientLine, /Pan 40/);
+    assert.match(view.patientLine, /Telma-H/);
+    assert.equal(
+      view.gapsLine,
+      'Some combinations could not be checked — ask pharmacist.'
+    );
+    assert.equal(containsTechnicalWords(patientText(view)), false, patientText(view));
+    assert.ok(!/\b3\b/.test(patientText(view)));
+    // Doctor layer: pair names + severity + source + counts, mechanism once.
+    assert.equal(view.doctor.pairs[0].pairLabel, 'Pantoprazole + Telmisartan');
+    assert.equal(view.doctor.pairs[0].severity, 'moderate');
+    assert.equal(view.doctor.pairs[0].source, 'DDInter 2.0');
+    assert.equal(view.doctor.counts.unknownSeverityPairs, 3);
+    const mech = view.doctor.pairs[0].mechanism;
+    assert.equal(mech.split('may reduce activation').length - 1, 1);
+    // Card mechanism + provenance copies of the same sentence are dropped.
+    assert.equal(view.doctor.cardRows[0].mechanism, '');
+    assert.equal(view.doctor.cardRows[0].provenance.length, 0);
+  });
+
+  it('ORS major: 🔴 dangerous wins over moderate and gaps', () => {
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: salts('ORS', 'potassium chloride'),
+      grouped_cards: [
+        { id: 'm', severity: 'moderate', delta_status: 'new_delta' },
+        {
+          id: 'ors',
+          severity: 'major',
+          delta_status: 'new_delta',
+          sub_alerts: [
+            { pair: ['potassium chloride', 'telmisartan'], severity: 'major' },
+          ],
+        },
+      ],
+      unassessed: [{ type: 'pair_coverage_gap', pair_count: 2 }],
+    });
+    const view = buildPatientView(evaluation);
+    assert.equal(view.state, 'dangerous');
+    assert.equal(view.headline, 'Dangerous — ask doctor first');
+    assert.match(view.patientLine, /ORS/);
+    assert.ok(view.gapsLine);
+    assert.equal(view.doctor.counts.coverageGapPairs, 2);
+    assert.equal(containsTechnicalWords(patientText(view)), false);
+  });
+
+  it('Benadryl moderate + variant to confirm: 🟡 with gaps line, never green', () => {
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: salts('Benadryl', 'diphenhydramine'),
+      grouped_cards: [{ id: 'b', severity: 'moderate', delta_status: 'new_delta' }],
+      unassessed: [
+        { type: 'variant_confirm', input: 'Benadryl variant', detail: 'Confirm exact variant.' },
+      ],
+    });
+    const view = buildPatientView(evaluation);
+    assert.equal(view.state, 'check');
+    assert.match(view.patientLine, /Benadryl/);
+    assert.ok(view.gapsLine);
+    assert.equal(view.doctor.counts.otherUnassessed, 1);
+  });
+
+  it('cetirizine 0 graded + unknown gaps: ⚪ could not check, not green', () => {
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'UNASSESSED_PRESENT',
+      salts: salts('Cetirizine', 'cetirizine'),
+      grouped_cards: [],
+      unassessed: [{ type: 'unknown_severity_pairs', pair_count: 4 }],
+    });
+    const view = buildPatientView(evaluation);
+    assert.equal(view.state, 'could_not_check');
+    assert.equal(view.headline, 'Could not check — ask pharmacist');
+    assert.match(view.patientLine, /Cetirizine/);
+    assert.equal(view.gapsLine, null);
+    assert.equal(containsTechnicalWords(patientText(view)), false);
+  });
+
+  it('minor only maps to 🟡 check, never green; green only when complete and clear', () => {
+    const minorEval = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      grouped_cards: [{ id: 'mi', severity: 'minor', delta_status: 'new_delta' }],
+      unassessed: [],
+    });
+    assert.equal(buildPatientView(minorEval).state, 'check');
+
+    const clearEval = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'NO_NEW_ALERTS_ASSESSED',
+      grouped_cards: [],
+      unassessed: [],
+    });
+    const clear = buildPatientView(clearEval);
+    assert.equal(clear.state, 'no_problem');
+    assert.equal(
+      clear.headline,
+      'No problem found in the pairs we could check'
+    );
+    assert.ok(!/safe/i.test(patientText(clear)));
+    // A topical (skin) item revokes green.
+    assert.equal(
+      buildPatientView(clearEval, { topicalCount: 1 }).state,
+      'could_not_check'
+    );
+  });
+
+  it('backend patient_line is used when plain, dropped when technical', () => {
+    const plain = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      grouped_cards: [
+        {
+          id: 'x',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          patient_line: 'Pan 40 may not suit your regular Telma-H. Please check with your doctor.',
+        },
+      ],
+      unassessed: [],
+    });
+    assert.match(buildPatientView(plain).patientLine, /^Pan 40 may not suit/);
+
+    const technical = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      grouped_cards: [
+        {
+          id: 'x',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          patient_line: 'DDInter moderate severity pair, coverage gap remains.',
+        },
+      ],
+      unassessed: [],
+    });
+    const view = buildPatientView(technical);
+    assert.equal(containsTechnicalWords(view.patientLine), false, view.patientLine);
+    assert.ok(!view.patientLine.includes('DDInter'));
+  });
+
+  it('dedupeSentences removes a repeated mechanism sentence', () => {
+    assert.equal(
+      dedupeSentences('Raises bleeding risk. Raises bleeding risk. Monitor INR.'),
+      'Raises bleeding risk. Monitor INR.'
+    );
+  });
+});
+
+describe('did-you-mean search (confirm-required, never auto-add)', () => {
+  it('citrizen suggests Cetirizine first and requires confirmation', () => {
+    const results = fuzzySearchSeed('citrizen', 6);
+    assert.ok(results.length > 0);
+    assert.equal(results[0].name, 'Cetirizine');
+    assert.equal(getDidYouMean('citrizen', results)?.name, 'Cetirizine');
+    assert.equal(isExactSearchMatch('citrizen', results), false);
+  });
+
+  it('correct cetirizine is exact, Cetirizine first, no did-you-mean', () => {
+    const results = fuzzySearchSeed('cetirizine', 6);
+    assert.equal(results[0].name, 'Cetirizine');
+    assert.equal(getDidYouMean('cetirizine', results), null);
+    assert.equal(isExactSearchMatch('cetirizine', results), true);
+  });
+
+  it('unmapped text yields no suggestion to silently add', () => {
+    const results = fuzzySearchSeed('xyzqqunknown', 6);
+    assert.equal(results.length, 0);
+    assert.equal(getDidYouMean('xyzqqunknown', results), null);
   });
 });

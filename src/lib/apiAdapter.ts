@@ -44,6 +44,15 @@ export interface NormalizedProvenanceItem {
   omegaLegs?: NormalizedOmegaLeg[];
 }
 
+export interface NormalizedSubAlert {
+  /** Pair names exactly as the backend sent them, e.g. ['pantoprazole', 'clopidogrel']. */
+  pair: string[];
+  severity: 'major' | 'moderate' | 'minor' | 'unknown';
+  mechanism: string;
+  action: string | null;
+  source: string | null;
+}
+
 export interface NormalizedCard {
   id: string;
   syndrome: string;
@@ -57,6 +66,10 @@ export interface NormalizedCard {
   salts: string[];
   provenance: NormalizedProvenanceItem[];
   sourceKind: 'grouped' | 'lab' | 'duplication';
+  /** Optional plain-language patient line from the backend (grouped_cards[].patient_line). */
+  patientLine?: string | null;
+  /** Pair-level detail for the doctor & pharmacist layer (grouped_cards[].sub_alerts). */
+  subAlerts?: NormalizedSubAlert[];
 }
 
 export interface NormalizedUnassessed {
@@ -65,6 +78,10 @@ export interface NormalizedUnassessed {
   type: string;
   banner: string;
   detail: string | null;
+  /** Doctor-layer only: how many pairs this item covers, when the backend says. */
+  pairCount?: number;
+  /** Doctor-layer only: the pairs themselves, when the backend sends them. */
+  pairs?: string[][];
 }
 
 export interface NormalizedEvaluation {
@@ -128,6 +145,38 @@ function asNum(val: unknown): number | null {
 
 function asStr(val: unknown): string {
   return typeof val === 'string' ? scrubLadip(val) : '';
+}
+
+/**
+ * Remove duplicated sentences from mechanism/detail text. The backend
+ * sometimes repeats the same mechanism sentence (mechanism_and_source
+ * plus a provenance note, or the sentence twice in one field); the
+ * patient/doctor layers must show it once. Comparison ignores case,
+ * punctuation and extra whitespace.
+ */
+export function dedupeSentences(text: string): string {
+  const trimmed = text.replace(/\s+/g, ' ').trim();
+  if (!trimmed) return '';
+  const parts = trimmed.match(/[^.!?]+[.!?]+|[^.!?]+$/g) ?? [trimmed];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const sentence = part.trim();
+    if (!sentence) continue;
+    const key = sentence.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    out.push(sentence);
+  }
+  return out.join(' ');
+}
+
+/** True when two detail strings say the same thing (for de-duplicating layers). */
+export function isSameDetail(a: string, b: string): boolean {
+  const norm = (t: string) =>
+    dedupeSentences(t).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const na = norm(a);
+  return na.length > 0 && na === norm(b);
 }
 
 /**
@@ -322,6 +371,53 @@ function collectSaltsFromCard(raw: Record<string, unknown>): string[] {
   return Array.from(out);
 }
 
+function normalizeSubAlerts(raw: unknown): NormalizedSubAlert[] {
+  if (!Array.isArray(raw)) return [];
+  const out: NormalizedSubAlert[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const sub = entry as Record<string, unknown>;
+    let pair: string[] = [];
+    if (Array.isArray(sub.pair)) {
+      pair = sub.pair
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x) => scrubLadip(x.trim()));
+    } else if (typeof sub.pair === 'string' && sub.pair.trim()) {
+      pair = sub.pair.split(/\s*\+\s*|\s*\/\s*/).map((x) => scrubLadip(x.trim())).filter(Boolean);
+    }
+    if (pair.length === 0 && Array.isArray(sub.salts)) {
+      pair = sub.salts
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x) => scrubLadip(x.trim()));
+    }
+    // Mechanism overlay fields (Lane 2 may add these); first non-empty wins,
+    // de-duplicated so an overlay repeating the base text shows once.
+    const mechanism = dedupeSentences(
+      asStr(
+        sub.mechanism_overlay ??
+          sub.overlay_mechanism ??
+          sub.mechanism_note ??
+          sub.overlay_note ??
+          sub.cited_mechanism ??
+          sub.mechanism_and_source ??
+          sub.mechanism ??
+          sub.detail
+      )
+    );
+    const sourceRaw =
+      sub.source ?? sub.provenance_type ?? sub.evidence_source ?? null;
+    out.push({
+      pair,
+      severity: asSeverity(sub.severity ?? sub.level),
+      mechanism,
+      action:
+        asStr(sub.safer_alternative_or_cap ?? sub.safer_alternative ?? sub.action) || null,
+      source: typeof sourceRaw === 'string' && sourceRaw.trim() ? scrubLadip(sourceRaw.trim()) : null,
+    });
+  }
+  return out;
+}
+
 function normalizeCard(
   raw: Record<string, unknown>,
   sourceKind: 'grouped' | 'lab' | 'duplication',
@@ -337,8 +433,9 @@ function normalizeCard(
   const id = String(raw.id ?? defaultId);
   const title = asStr(raw.title ?? raw.headline ?? syndrome) || 'Clinical review item';
   const mechanism =
-    asStr(raw.mechanism_and_source ?? raw.mechanism ?? raw.detail) ||
-    'Review this finding with the prescribing clinician.';
+    dedupeSentences(
+      asStr(raw.mechanism_and_source ?? raw.mechanism ?? raw.detail)
+    ) || 'Review this finding with the prescribing clinician.';
   const action =
     asStr(raw.safer_alternative_or_cap ?? raw.safer_alternative ?? raw.action) ||
     'For clinician review.';
@@ -366,6 +463,11 @@ function normalizeCard(
     salts: collectSaltsFromCard(raw),
     provenance: normalizeCardProvenance(raw.provenance, regimenSalts),
     sourceKind,
+    patientLine:
+      typeof raw.patient_line === 'string' && raw.patient_line.trim()
+        ? dedupeSentences(asStr(raw.patient_line))
+        : null,
+    subAlerts: normalizeSubAlerts(raw.sub_alerts),
   };
 }
 
@@ -476,6 +578,20 @@ export function normalizeEvaluateResponse(raw: unknown): NormalizedEvaluation {
       type: String(u.type ?? 'unassessed'),
       banner: asStr(u.banner) || 'UNASSESSED — NOT IN DATABASE (CLINICAL JUDGMENT REQUIRED)',
       detail: u.detail ? asStr(u.detail) : null,
+      pairCount:
+        asNum(u.pair_count) ??
+        (Array.isArray(u.pairs) ? u.pairs.length : undefined),
+      pairs: Array.isArray(u.pairs)
+        ? u.pairs
+            .map((pr) =>
+              Array.isArray(pr)
+                ? pr.filter((x): x is string => typeof x === 'string').map((x) => scrubLadip(x))
+                : typeof pr === 'string'
+                ? [scrubLadip(pr)]
+                : []
+            )
+            .filter((pr) => pr.length > 0)
+        : undefined,
     }));
 
   const missingLabsForCollapse = Array.isArray(prov.missing_labs_for_collapse)

@@ -22,6 +22,7 @@ import {
 import {
   formatSaltsSummary,
   fuzzySearchSeed,
+  getDidYouMean,
   lookupOverlayEntry,
   type SearchItem,
 } from '../../src/lib/fuzzySearch';
@@ -140,6 +141,14 @@ export default function HomeScreen() {
     () => (query.trim().length >= 2 ? fuzzySearchSeed(query, 6) : []),
     [query]
   );
+  // "citrizen" -> "Did you mean Cetirizine?" Confirm-required: a fuzzy
+  // suggestion is never auto-added, and unmapped typed text is never
+  // silently added either.
+  const didYouMean = useMemo(
+    () => getDidYouMean(query, searchResults),
+    [query, searchResults]
+  );
+  const [pendingDidYouMean, setPendingDidYouMean] = useState<SearchItem | null>(null);
 
   const hasAdditions = addedStrips.length > 0 || topicalNotices.length > 0;
 
@@ -270,7 +279,7 @@ export default function HomeScreen() {
         `Added ${matchedBrands.join(', ')} — matched automatically from the photo. ` +
           'Please check the name below is exactly what is printed on your strip; remove it if not.' +
           (topicalNames.length > 0
-            ? ` ${topicalNames.join(', ')} is applied on skin — unassessed for tablet interactions, not added as a tablet.`
+            ? ` ${topicalNames.join(', ')} is applied on skin — it could not be checked like a tablet, and was not added as a tablet.`
             : '')
       );
       // No stale scan result/asset survives an auto-add.
@@ -411,7 +420,7 @@ export default function HomeScreen() {
             `Added ${systemic.join(', ')} after your confirmation. ` +
               'It is listed below — remove it if the name does not match your strip.' +
               (topical.length > 0
-                ? ` ${topical.join(', ')} is applied on skin — unassessed for tablet interactions, not added as a tablet.`
+                ? ` ${topical.join(', ')} is applied on skin — it could not be checked like a tablet, and was not added as a tablet.`
                 : '')
           );
         } else {
@@ -423,8 +432,8 @@ export default function HomeScreen() {
             ...(tier ? { tier } : {}),
           });
           setAddedNotice(
-            `${topical.join(', ')} is applied on skin — unassessed for tablet ` +
-              'interactions and not added as a tablet.'
+            `${topical.join(', ')} is applied on skin — it could not be checked like a tablet ` +
+              'and was not added as a tablet.'
           );
         }
         closeConfirmSheet();
@@ -487,6 +496,7 @@ export default function HomeScreen() {
     );
     setQuery('');
     setPendingVerify(null);
+    setPendingDidYouMean(null);
   };
 
   const handleChipPress = (chip: string) => {
@@ -512,6 +522,12 @@ export default function HomeScreen() {
 
   const handleSearchPress = (item: SearchItem) => {
     void Haptics.selectionAsync().catch(() => {});
+    // A did-you-mean (fuzzy, non-exact) suggestion needs an explicit
+    // confirm tap before anything is added.
+    if (didYouMean && item.name === didYouMean.name && !pendingDidYouMean) {
+      setPendingDidYouMean(item);
+      return;
+    }
     // Ambiguous overlay brands (verifyAlways) are never added directly:
     // the user must confirm the exact variant/composition first.
     if (item.verifyAlways) {
@@ -537,7 +553,7 @@ export default function HomeScreen() {
           </Text>
           <Text style={styles.subtitle}>
             Check a new tablet against {RAMESH_PATIENT.displayName}&apos;s regular medicines
-            for possible interactions. Unknown medicines stay unassessed — never assumed safe.
+            before taking it. If we cannot check a medicine, we will say so clearly — please ask your pharmacist then.
           </Text>
         </View>
 
@@ -568,6 +584,7 @@ export default function HomeScreen() {
               // A new query supersedes any pending exact-strip confirmation
               // and any earlier added-medicine notice.
               setPendingVerify(null);
+              setPendingDidYouMean(null);
               setAddedNotice(null);
               setQuery(text);
             }}
@@ -596,6 +613,72 @@ export default function HomeScreen() {
           ) : null}
         </View>
 
+        {didYouMean && !pendingDidYouMean ? (
+          <Pressable
+            onPress={() => handleSearchPress(didYouMean)}
+            accessibilityRole="button"
+            accessibilityLabel={`Did you mean ${didYouMean.name}? Tap to confirm before adding`}
+            style={styles.didYouMeanBox}
+          >
+            <Text style={styles.didYouMeanText}>
+              Did you mean{' '}
+              <Text style={styles.didYouMeanName}>{didYouMean.name}</Text>?
+            </Text>
+            <Text style={styles.didYouMeanHint}>
+              Tap to confirm — nothing is added until you say yes.
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {pendingDidYouMean ? (
+          <View style={styles.verifyBox} accessibilityRole="alert">
+            <Text style={styles.verifyTitle}>
+              Did you mean {pendingDidYouMean.name}?
+            </Text>
+            <Text style={styles.verifyText}>
+              You typed “{query.trim()}”. Please check this is the medicine on
+              your strip before adding it:
+            </Text>
+            <Text style={styles.verifySalts}>
+              {pendingDidYouMean.name} — {formatSaltsSummary(pendingDidYouMean.salts)}
+            </Text>
+            <View style={styles.verifyActions}>
+              <Pressable
+                onPress={() => {
+                  const item = pendingDidYouMean;
+                  setPendingDidYouMean(null);
+                  if (item.verifyAlways) setPendingVerify(item);
+                  else addSearchItem(item);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Yes, add ${pendingDidYouMean.name}`}
+                style={styles.verifyConfirmBtn}
+              >
+                <Text style={styles.verifyConfirmText}>
+                  Yes, add {pendingDidYouMean.name}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setPendingDidYouMean(null)}
+                accessibilityRole="button"
+                accessibilityLabel="No, do not add"
+                style={styles.verifyCancelBtn}
+              >
+                <Text style={styles.verifyCancelText}>No, not this one</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+
+        {query.trim().length >= 2 && searchResults.length === 0 ? (
+          <View style={styles.notFoundBox} accessibilityRole="alert">
+            <Text style={styles.notFoundText}>
+              We could not find “{query.trim()}”. Please check the spelling on
+              the strip, or ask your pharmacist. It has not been added.
+            </Text>
+          </View>
+        ) : null}
+
         {searchResults.length > 0 ? (
           <View style={styles.dropdown}>
             {searchResults.map((item, idx) => (
@@ -605,7 +688,7 @@ export default function HomeScreen() {
                 accessibilityRole="button"
                 accessibilityLabel={`${item.name}. ${formatSaltsSummary(item.salts)}${
                   !item.systemic
-                    ? '. Skin cream or gel, unassessed for tablet interactions'
+                    ? '. Skin cream or gel, could not be checked like a tablet'
                     : item.verifyAlways
                     ? '. Exact strip must be verified before adding'
                     : ''
@@ -651,7 +734,7 @@ export default function HomeScreen() {
             <Text style={styles.verifySalts}>
               {pendingVerify.salts.length > 0
                 ? formatSaltsSummary(pendingVerify.salts)
-                : 'Ingredients not listed for this variant — it may stay unassessed.'}
+                : 'Ingredients not listed for this variant — we may not be able to check it.'}
             </Text>
             {pendingVerify.note ? (
               <Text style={styles.verifyText}>{pendingVerify.note}</Text>
@@ -904,6 +987,45 @@ const styles = StyleSheet.create({
     fontSize: 16,
     color: colors.ink,
     paddingVertical: spacing.sm,
+  },
+  didYouMeanBox: {
+    backgroundColor: colors.pastelBlue,
+    borderWidth: 1,
+    borderColor: colors.pastelBlueBorder,
+    borderRadius: radii.panel,
+    padding: spacing.lg,
+    gap: 2,
+    marginTop: -spacing.sm,
+  },
+  didYouMeanText: {
+    fontFamily: fonts.medium,
+    fontSize: 17,
+    lineHeight: 24,
+    color: colors.ink,
+  },
+  didYouMeanName: {
+    fontFamily: fonts.bold,
+    color: colors.brandBlueInk,
+  },
+  didYouMeanHint: {
+    fontFamily: fonts.regular,
+    fontSize: 14,
+    lineHeight: 20,
+    color: colors.inkSecondary,
+  },
+  notFoundBox: {
+    backgroundColor: colors.pastelSand,
+    borderWidth: 1,
+    borderColor: colors.pastelSandBorder,
+    borderRadius: radii.panel,
+    padding: spacing.lg,
+    marginTop: -spacing.sm,
+  },
+  notFoundText: {
+    fontFamily: fonts.medium,
+    fontSize: 15,
+    lineHeight: 22,
+    color: colors.ink,
   },
   dropdown: {
     borderWidth: 1,
