@@ -73,13 +73,44 @@ export const PATIENT_BANNED_WORDS = [
   'safe',
   'safely',
   'safety',
+  // Salt (generic) names: the patient knows brands, not salts. A backend
+  // patient_line naming a salt is dropped for the plain fallback.
+  'telmisartan',
+  'pantoprazole',
+  'atorvastatin',
+  'hydrochlorothiazide',
+  'diphenhydramine',
+  'potassium chloride',
+  'sodium citrate',
+  'glimepiride',
+  'metformin',
+  'aspirin',
 ] as const;
 
 export function containsTechnicalWords(text: string): boolean {
-  const lower = ` ${text.toLowerCase()} `;
-  return PATIENT_BANNED_WORDS.some((w) =>
-    new RegExp(`[^a-z]${w.replace('-', '\\-')}[^a-z]`).test(lower)
-  );
+  // "body salt" is plain language (e.g. magnesium, an important body
+  // salt) and must not trip the 'salt' ban; any other 'salt' still does.
+  const cleaned = text.toLowerCase().replace(/\bbody salts?\b/g, 'body mineral');
+  const lower = ` ${cleaned} `;
+  if (
+    PATIENT_BANNED_WORDS.some((w) =>
+      new RegExp(
+        `[^a-z]${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^a-z]`
+      ).test(lower)
+    )
+  )
+    return true;
+  // No counts in the patient layer ("3 pairs", "2 alerts").
+  if (/\b\d+\s*(?:pairs?|alerts?)\b/.test(cleaned)) return true;
+  if (/\b(?:pairs?|alerts?)\s*[:=]?\s*\d+\b/.test(cleaned)) return true;
+  // No directive / all-clear phrasing from the backend line: the patient
+  // layer only ever says ask/check with doctor or pharmacist.
+  if (/\b(?:stop|start)\b/.test(cleaned)) return true;
+  if (/\bdo(?:\s+not|n't)\s+take\b/.test(cleaned)) return true;
+  if (/\byou\s+can\s+take\b/.test(cleaned)) return true;
+  if (/\bno\s+conflicts?\b/.test(cleaned)) return true;
+  if (/\ball[-\s]clear\b/.test(cleaned)) return true;
+  return false;
 }
 
 export interface DoctorPairRow {
@@ -89,6 +120,11 @@ export interface DoctorPairRow {
   action: string | null;
   source: string | null;
   cardTitle: string;
+  /** Mechanism-overlay detail, doctor drawer only. */
+  overlayCaveat?: string | null;
+  overlayBadge?: string | null;
+  overlayEvidenceStrength?: string | null;
+  overlaySources?: string[];
 }
 
 export interface DoctorDetails {
@@ -160,8 +196,14 @@ function joinNames(names: string[]): string {
 function medicineNames(
   evaluation: NormalizedEvaluation,
   cards: NormalizedCard[]
-): { added: string[]; regular: string[] } {
+): {
+  added: string[];
+  regular: string[];
+  hasAdded: boolean;
+  regularNameUnknown: boolean;
+} {
   const addedBrands: string[] = [];
+  const addedSaltNames: string[] = [];
   const regularBrands: string[] = [];
   const brandBySalt = new Map<string, string>();
   const addedSalts = new Set<string>();
@@ -169,12 +211,14 @@ function medicineNames(
     if (s.sourceBrand) brandBySalt.set(s.name.toLowerCase(), s.sourceBrand);
     if (s.origin === 'addition') {
       addedSalts.add(s.name.toLowerCase());
+      addedSaltNames.push(s.name);
       if (s.sourceBrand) addedBrands.push(s.sourceBrand);
     } else if (s.origin === 'baseline' && s.sourceBrand) {
       regularBrands.push(s.sourceBrand);
     }
   }
   const regularFromPairs: string[] = [];
+  let regularNameUnknown = false;
   for (const card of cards) {
     for (const sub of card.subAlerts ?? []) {
       for (const name of sub.pair) {
@@ -182,16 +226,32 @@ function medicineNames(
         if (addedSalts.has(key)) continue;
         const brand = brandBySalt.get(key);
         // Name the regular medicine the way the patient knows it (brand
-        // on their strip) when we can map it; otherwise the pair name.
+        // on their strip) when we can map it. When source_brand is null
+        // the pair name is a salt (e.g. telmisartan) — never put that in
+        // the patient line; the fallback says "one of your regular
+        // medicines" instead.
         if (brand && !addedBrands.includes(brand)) regularFromPairs.push(brand);
-        else if (!brand && addedSalts.size > 0) regularFromPairs.push(name);
+        else if (!brand && addedSalts.size > 0) regularNameUnknown = true;
       }
     }
   }
   const regular = regularFromPairs.length > 0 ? regularFromPairs : [];
+  // Added medicine: brand when known. With source_brand null the added
+  // name the patient supplied is the generic itself, so a single added
+  // salt name is still named (never dropped); several brand-less added
+  // salts (an FDC) fall back to "this new medicine" in the template.
+  const uniqueAddedSalts = Array.from(new Set(addedSaltNames));
+  const added =
+    addedBrands.length > 0
+      ? Array.from(new Set(addedBrands))
+      : uniqueAddedSalts.length === 1
+      ? uniqueAddedSalts
+      : [];
   return {
-    added: Array.from(new Set(addedBrands)),
+    added,
     regular: Array.from(new Set(regular)),
+    hasAdded: addedSalts.size > 0,
+    regularNameUnknown: regularNameUnknown && regular.length === 0,
   };
 }
 
@@ -199,15 +259,21 @@ function fallbackPatientLine(
   state: PatientState,
   severity: NormalizedCard['severity'] | null,
   added: string[],
-  regular: string[]
+  regular: string[],
+  opts?: { hasAdded?: boolean; regularNameUnknown?: boolean }
 ): string {
-  const addedText = joinNames(added);
+  const addedText =
+    joinNames(added) || (opts?.hasAdded ? 'This new medicine' : '');
   const regularText = joinNames(regular.slice(0, 3));
+  // Regular medicine known only by its salt name: say this, never the salt.
+  const regularPhrase = opts?.regularNameUnknown
+    ? 'one of your regular medicines'
+    : 'your regular medicines';
   if (state === 'dangerous') {
     if (addedText && regularText)
       return `${addedText} may clash with your regular ${regularText}. Please ask your doctor before taking it.`;
     if (addedText)
-      return `${addedText} may clash with your regular medicines. Please ask your doctor before taking it.`;
+      return `${addedText} may clash with ${regularPhrase}. Please ask your doctor before taking it.`;
     if (regularText)
       return `${regularText} may clash when taken together. Please ask your doctor first.`;
     return 'One of these medicines may clash with your regular medicines. Please ask your doctor first.';
@@ -217,20 +283,24 @@ function fallbackPatientLine(
       if (addedText && regularText)
         return `${addedText} may have a small effect with your regular ${regularText}. Please mention it to your doctor.`;
       if (addedText)
-        return `${addedText} may have a small effect with your regular medicines. Please mention it to your doctor.`;
+        return `${addedText} may have a small effect with ${regularPhrase}. Please mention it to your doctor.`;
       return 'There is a small effect to mention to your doctor at your next visit.';
     }
     if (addedText && regularText)
       return `${addedText} may not suit your regular ${regularText}. Please check with your doctor.`;
     if (addedText)
-      return `${addedText} may not suit your regular medicines. Please check with your doctor.`;
-    if (regularText)
+      return `${addedText} may not suit ${regularPhrase}. Please check with your doctor.`;
+    if (regular.length >= 2)
       return `${regularText} may not suit each other. Please check with your doctor.`;
+    if (regularText)
+      return `${regularText} may not suit one of your other regular medicines. Please check with your doctor.`;
     return 'One of these medicines may not suit your regular medicines. Please check with your doctor.';
   }
   if (state === 'could_not_check') {
     if (addedText)
-      return `We could not check ${addedText} fully against your regular medicines. Please ask your pharmacist.`;
+      return `We could not check ${
+        addedText === 'This new medicine' ? 'this new medicine' : addedText
+      } fully against your regular medicines. Please ask your pharmacist.`;
     return 'We could not check some combinations fully. Please ask your pharmacist.';
   }
   return 'Still confirm any new medicine with your doctor or pharmacist before taking it.';
@@ -276,7 +346,10 @@ export function buildPatientView(
       : 'no_problem';
 
   const topCard = major[0] ?? moderate[0] ?? minor[0] ?? unknownCards[0] ?? null;
-  const { added, regular } = medicineNames(evaluation, graded.length ? graded : cards);
+  const { added, regular, hasAdded, regularNameUnknown } = medicineNames(
+    evaluation,
+    graded.length ? graded : cards
+  );
 
   // Backend plain line wins only if it is actually plain: a line carrying
   // technical words is dropped in favour of the generic template, never
@@ -285,7 +358,10 @@ export function buildPatientView(
   const patientLine =
     backendLine && !containsTechnicalWords(backendLine)
       ? dedupeSentences(backendLine)
-      : fallbackPatientLine(state, topCard?.severity ?? null, added, regular);
+      : fallbackPatientLine(state, topCard?.severity ?? null, added, regular, {
+          hasAdded,
+          regularNameUnknown,
+        });
 
   const gapsLine =
     (state === 'dangerous' || state === 'check') && hasGaps
@@ -312,6 +388,10 @@ export function buildPatientView(
         action: sub.action,
         source: sub.source,
         cardTitle: card.title,
+        overlayCaveat: sub.overlayCaveat ?? null,
+        overlayBadge: sub.overlayBadge ?? null,
+        overlayEvidenceStrength: sub.overlayEvidenceStrength ?? null,
+        overlaySources: sub.overlaySources ?? [],
       });
     }
   }

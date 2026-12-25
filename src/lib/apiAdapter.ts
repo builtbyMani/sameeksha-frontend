@@ -51,6 +51,11 @@ export interface NormalizedSubAlert {
   mechanism: string;
   action: string | null;
   source: string | null;
+  /** Doctor-layer only: mechanism-overlay caveat/badge/evidence/sources. */
+  overlayCaveat?: string | null;
+  overlayBadge?: string | null;
+  overlayEvidenceStrength?: string | null;
+  overlaySources?: string[];
 }
 
 export interface NormalizedCard {
@@ -390,20 +395,53 @@ function normalizeSubAlerts(raw: unknown): NormalizedSubAlert[] {
         .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
         .map((x) => scrubLadip(x.trim()));
     }
-    // Mechanism overlay fields (Lane 2 may add these); first non-empty wins,
-    // de-duplicated so an overlay repeating the base text shows once.
+    // Backend mechanism_overlay is an OBJECT or null:
+    // {mechanism, patient_line, badge, sources, caveat,
+    //  evidence_strength, clinician_action} — never a string. Read
+    // .mechanism off it (a plain string is still tolerated), and fall
+    // through to sub.mechanism when the overlay is null/empty, so the
+    // doctor drawer never blanks on overlay pairs (ORS/Pan 40/Benadryl).
+    const overlayRaw = sub.mechanism_overlay;
+    const overlay =
+      overlayRaw && typeof overlayRaw === 'object'
+        ? (overlayRaw as Record<string, unknown>)
+        : null;
+    const firstMechanism = (...vals: unknown[]): string => {
+      for (const v of vals) {
+        if (typeof v === 'string' && v.trim()) return asStr(v);
+        if (v && typeof v === 'object') {
+          const inner = (v as Record<string, unknown>).mechanism;
+          if (typeof inner === 'string' && inner.trim()) return asStr(inner);
+        }
+      }
+      return '';
+    };
     const mechanism = dedupeSentences(
-      asStr(
-        sub.mechanism_overlay ??
-          sub.overlay_mechanism ??
-          sub.mechanism_note ??
-          sub.overlay_note ??
-          sub.cited_mechanism ??
-          sub.mechanism_and_source ??
-          sub.mechanism ??
-          sub.detail
+      firstMechanism(
+        overlayRaw,
+        sub.overlay_mechanism,
+        sub.mechanism_note,
+        sub.overlay_note,
+        sub.cited_mechanism,
+        sub.mechanism_and_source,
+        sub.mechanism,
+        sub.detail
       )
     );
+    const overlaySources: string[] = [];
+    if (overlay && Array.isArray(overlay.sources)) {
+      for (const s of overlay.sources) {
+        if (typeof s === 'string' && s.trim()) {
+          overlaySources.push(scrubLadip(s.trim()));
+        } else if (s && typeof s === 'object') {
+          const rec = s as Record<string, unknown>;
+          const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+          const url = typeof rec.url === 'string' ? rec.url.trim() : '';
+          const label = title && url ? `${title} (${url})` : title || url;
+          if (label) overlaySources.push(scrubLadip(label));
+        }
+      }
+    }
     const sourceRaw =
       sub.source ?? sub.provenance_type ?? sub.evidence_source ?? null;
     out.push({
@@ -411,8 +449,19 @@ function normalizeSubAlerts(raw: unknown): NormalizedSubAlert[] {
       severity: asSeverity(sub.severity ?? sub.level),
       mechanism,
       action:
-        asStr(sub.safer_alternative_or_cap ?? sub.safer_alternative ?? sub.action) || null,
+        asStr(
+          sub.safer_alternative_or_cap ??
+            sub.safer_alternative ??
+            sub.action ??
+            overlay?.clinician_action
+        ) || null,
       source: typeof sourceRaw === 'string' && sourceRaw.trim() ? scrubLadip(sourceRaw.trim()) : null,
+      overlayCaveat: overlay ? asStr(overlay.caveat) || null : null,
+      overlayBadge: overlay ? asStr(overlay.badge) || null : null,
+      overlayEvidenceStrength: overlay
+        ? asStr(overlay.evidence_strength) || null
+        : null,
+      overlaySources,
     });
   }
   return out;

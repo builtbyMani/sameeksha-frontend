@@ -933,6 +933,216 @@ describe('patient-simple 4-state result layer', () => {
     assert.ok(!view.patientLine.includes('DDInter'));
   });
 
+  it('mechanism_overlay OBJECT: doctor mechanism/caveat/badge/sources shown, patient layer clean', () => {
+    // Backend-realistic payload: sub_alerts[].mechanism_overlay is an
+    // object (or null), never a string.
+    const evaluation = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: salts('Pan 40', 'pantoprazole'),
+      grouped_cards: [
+        {
+          id: 'pan-hctz',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          title: 'Magnesium lowering',
+          patient_line:
+            'If this acidity medicine is used for a long time, it and the water tablet in your BP medicine can both lower magnesium, an important body salt. Please ask your doctor whether a blood test is needed.',
+          sub_alerts: [
+            {
+              pair: ['hydrochlorothiazide', 'pantoprazole'],
+              severity: 'moderate',
+              mechanism:
+                'DDInter 2.0 severity row; bulk data carries no mechanism text.',
+              mechanism_overlay: {
+                mechanism:
+                  'Additive magnesium lowering with prolonged use (hypothesised, not proven).',
+                patient_line:
+                  'Both can lower magnesium, an important body salt.',
+                badge: 'clinician-review-pending',
+                sources: [
+                  {
+                    title: 'Pantoprazole prescribing information (DailyMed)',
+                    url: 'https://dailymed.nlm.nih.gov/example',
+                    accessed: '2026-12-25',
+                  },
+                ],
+                caveat: 'Duration-dependent; not proven at short courses.',
+                evidence_strength: 'label_warning_duration_dependent',
+                clinician_action: 'Consider serum magnesium monitoring.',
+              },
+            },
+            {
+              pair: ['pantoprazole', 'telmisartan'],
+              severity: 'moderate',
+              mechanism: 'Base mechanism when overlay is null.',
+              mechanism_overlay: null,
+            },
+            {
+              pair: ['atorvastatin', 'pantoprazole'],
+              severity: 'minor',
+              mechanism: 'Base mechanism when overlay mechanism is empty.',
+              mechanism_overlay: { mechanism: '', badge: 'x', sources: [] },
+            },
+          ],
+        },
+      ],
+      unassessed: [],
+    });
+    const view = buildPatientView(evaluation);
+    const overlayPair = view.doctor.pairs[0];
+    assert.match(overlayPair.mechanism, /Additive magnesium lowering/);
+    assert.equal(overlayPair.overlayBadge, 'clinician-review-pending');
+    assert.match(overlayPair.overlayCaveat ?? '', /Duration-dependent/);
+    assert.equal(
+      overlayPair.overlayEvidenceStrength,
+      'label_warning_duration_dependent'
+    );
+    assert.match(overlayPair.overlaySources?.[0] ?? '', /DailyMed/);
+    assert.match(overlayPair.action ?? '', /serum magnesium/);
+    // Null / empty-mechanism overlays fall through to sub.mechanism.
+    assert.equal(
+      view.doctor.pairs[1].mechanism,
+      'Base mechanism when overlay is null.'
+    );
+    assert.equal(
+      view.doctor.pairs[2].mechanism,
+      'Base mechanism when overlay mechanism is empty.'
+    );
+    // "body salt" plain line is shown, not dropped for the word salt.
+    assert.match(view.patientLine, /body salt/);
+    // No overlay/doctor detail leaks into the patient layer.
+    assert.ok(!/hypothesised|clinician-review|DailyMed|Duration-dependent/.test(patientText(view)));
+  });
+
+  it('containsTechnicalWords rejects salt names, counts and directive/all-clear phrasing', () => {
+    for (const salt of [
+      'telmisartan',
+      'pantoprazole',
+      'atorvastatin',
+      'hydrochlorothiazide',
+      'diphenhydramine',
+      'potassium chloride',
+      'sodium citrate',
+      'glimepiride',
+      'metformin',
+      'aspirin',
+    ]) {
+      assert.equal(
+        containsTechnicalWords(`This may clash with ${salt}. Ask your doctor.`),
+        true,
+        salt
+      );
+    }
+    for (const line of [
+      'We found 3 pairs to check with your doctor.',
+      'There are 2 alerts for your doctor.',
+      'Stop this medicine and ask your doctor.',
+      'Start this medicine after asking your doctor.',
+      'Do not take this with your regular medicine.',
+      "Don't take this with your regular medicine.",
+      'You can take this with your regular medicine.',
+      'No conflicts were found in the pairs we could check.',
+      'No conflict was found.',
+      'All clear for your regular medicines.',
+      'All-clear for your regular medicines.',
+      'A hidden salt duplication needs a doctor check.',
+    ]) {
+      assert.equal(containsTechnicalWords(line), true, line);
+    }
+    // Plain phrases stay allowed, including "body salt".
+    for (const line of [
+      'Both can lower magnesium, an important body salt. Please ask your doctor.',
+      'Pan 40 may not suit your regular Telma-H. Please check with your doctor.',
+      'This drink contains potassium, and your BP medicine can also raise potassium.',
+      'No problem found in the pairs we could check',
+    ]) {
+      assert.equal(containsTechnicalWords(line), false, line);
+    }
+  });
+
+  it('backend patient_line naming a salt or giving a directive is dropped for fallback', () => {
+    for (const badLine of [
+      'Pantoprazole may not suit telmisartan. Please check with your doctor.',
+      'You can take Pan 40 with your regular medicine.',
+      'All clear: no conflicts in 3 pairs.',
+    ]) {
+      const evaluation = normalizeEvaluateResponse({
+        ...fullEngine,
+        status: 'ACTION_REQUIRED',
+        salts: salts('Pan 40', 'pantoprazole'),
+        grouped_cards: [
+          {
+            id: 'x',
+            severity: 'moderate',
+            delta_status: 'new_delta',
+            patient_line: badLine,
+            sub_alerts: [
+              { pair: ['pantoprazole', 'telmisartan'], severity: 'moderate' },
+            ],
+          },
+        ],
+        unassessed: [],
+      });
+      const view = buildPatientView(evaluation);
+      assert.ok(!view.patientLine.includes(badLine), badLine);
+      assert.match(view.patientLine, /Pan 40/);
+      assert.equal(containsTechnicalWords(view.patientLine), false, view.patientLine);
+    }
+  });
+
+  it('source_brand null: fallback names added medicine, never regular salt, correct grammar', () => {
+    const noBrands = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: [
+        { name: 'telmisartan', source_brand: null, origin: 'baseline' },
+        { name: 'pantoprazole', source_brand: null, origin: 'addition' },
+      ],
+      grouped_cards: [
+        {
+          id: 'x',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          sub_alerts: [
+            { pair: ['pantoprazole', 'telmisartan'], severity: 'moderate' },
+          ],
+        },
+      ],
+      unassessed: [],
+    });
+    const view = buildPatientView(noBrands);
+    assert.equal(
+      view.patientLine,
+      'Pantoprazole may not suit one of your regular medicines. Please check with your doctor.'
+    );
+    assert.ok(!/telmisartan|each other/i.test(view.patientLine));
+
+    const addedBrandOnly = normalizeEvaluateResponse({
+      ...fullEngine,
+      status: 'ACTION_REQUIRED',
+      salts: [
+        { name: 'telmisartan', source_brand: null, origin: 'baseline' },
+        { name: 'pantoprazole', source_brand: 'Pan 40', origin: 'addition' },
+      ],
+      grouped_cards: [
+        {
+          id: 'x',
+          severity: 'moderate',
+          delta_status: 'new_delta',
+          sub_alerts: [
+            { pair: ['pantoprazole', 'telmisartan'], severity: 'moderate' },
+          ],
+        },
+      ],
+      unassessed: [],
+    });
+    assert.equal(
+      buildPatientView(addedBrandOnly).patientLine,
+      'Pan 40 may not suit one of your regular medicines. Please check with your doctor.'
+    );
+  });
+
   it('dedupeSentences removes a repeated mechanism sentence', () => {
     assert.equal(
       dedupeSentences('Raises bleeding risk. Raises bleeding risk. Monitor INR.'),

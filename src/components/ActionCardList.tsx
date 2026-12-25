@@ -170,14 +170,36 @@ export function ActionCardList({
                   {pair.mechanism ? (
                     <Text style={styles.doctorBody}>{pair.mechanism}</Text>
                   ) : null}
+                  {pair.overlayCaveat ? (
+                    <Text style={styles.doctorBody}>
+                      Caveat: {pair.overlayCaveat}
+                    </Text>
+                  ) : null}
                   {pair.action ? (
                     <Text style={styles.doctorBody}>
                       Clinician to consider: {pair.action}
                     </Text>
                   ) : null}
+                  {pair.overlayBadge || pair.overlayEvidenceStrength ? (
+                    <Text style={styles.doctorMeta}>
+                      {[
+                        pair.overlayBadge,
+                        pair.overlayEvidenceStrength
+                          ? `evidence: ${pair.overlayEvidenceStrength}`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </Text>
+                  ) : null}
                   {pair.source ? (
                     <Text style={styles.doctorMeta}>Source: {pair.source}</Text>
                   ) : null}
+                  {(pair.overlaySources ?? []).map((s, sIdx) => (
+                    <Text key={`${s}-${sIdx}`} style={styles.doctorMeta}>
+                      Overlay source: {s}
+                    </Text>
+                  ))}
                 </View>
               ))}
             </View>
